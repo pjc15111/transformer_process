@@ -27,8 +27,8 @@ The starter configuration has four always-awake, independently parameterized,
 single-layer workers (width 256, four heads). At each public token, all four
 publish their input KVs before any reads. Each worker attends to those inputs
 and all workers' prior input and completed-state KVs. Workers fire in the
-fixed order 3 → 2 → 1 → 0. Each completed state is immediately visible to
-subsequent workers at the same token position. Each worker forms its next query from its own previous
+fixed order 3 → 2 → 3 → 2 → 1 → 3 → 2 → 1 → 0. Each completed state is immediately visible to
+subsequent firings at the same token position and remains in the cache for later tokens. Each worker forms its next query from its own previous
 post-feed-forward hidden state, starting with a learned initial vector. Worker 0 always supplies
 the categorical distribution for the next public token.
 

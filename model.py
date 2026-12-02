@@ -25,6 +25,7 @@ class Workers(nn.Module):
         if width % heads or min(heads, count, context) < 1:
             raise ValueError("invalid head count, worker count or context")
         self.workers = nn.ModuleList(Worker(vocab, width, context) for _ in range(count))
+        self.firing_order = (3, 2, 3, 2, 1, 3, 2, 1, 0) if count == 4 else tuple(reversed(range(count)))
         self.heads = heads
         self.context = context
 
@@ -41,10 +42,11 @@ class Workers(nn.Module):
         batch = bank.size(0)
         # Each appended state has one entry per window in window order.
         same_window = torch.eye(groups, dtype=torch.bool, device=token.device) if mask is not None else None
-        states, state_kvs, logits = [], [], []
-        for i in reversed(range(len(self.workers))):
+        states = list(previous.unbind(1))
+        state_kvs = []
+        for i in self.firing_order:
             w = self.workers[i]
-            query = w.query(w.norm(previous[:, i]))
+            query = w.query(w.norm(states[i]))
             query = query.reshape(batch, groups, self.heads, -1).transpose(1, 2)
             keys, values = [t.reshape(batch, bank.size(1), self.heads, -1).transpose(1, 2)
                             for t in bank.chunk(2, -1)]
@@ -52,17 +54,17 @@ class Workers(nn.Module):
             y = xs[i] + w.output(mixed.transpose(1, 2).reshape_as(xs[i]))
             y = y + w.ff(y)
             state_kv = w.kv(w.norm(y))
-            states.append(y)
+            states[i] = y
             state_kvs.append(state_kv)
-            logits.append(w.readout(y))
             if i:
                 bank = torch.cat((bank, state_kv.reshape(batch, groups, -1)), 1)
                 if mask is not None:
                     mask = torch.cat((mask, same_window), 1)
 
-        # Restore worker-ID order in caches, recurrent states and public logits.
-        writes = torch.cat((inputs, torch.stack(state_kvs[::-1], 1)), 1)
-        return torch.stack(logits[::-1], 1), writes, torch.stack(states[::-1], 1)
+        # Cache every firing, but carry only each worker's latest state forward.
+        writes = torch.cat((inputs, torch.stack(state_kvs, 1)), 1)
+        logits = [w.readout(y) for w, y in zip(self.workers, states)]
+        return torch.stack(logits, 1), writes, torch.stack(states, 1)
 
     @torch.no_grad()
     def rollout(self, tokens, steps=None):
