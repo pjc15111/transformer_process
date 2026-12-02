@@ -52,3 +52,9 @@ The feed-forward widths absorb the parameter budget used by the workers'
 separate embeddings and readouts, matching total size to within 256 parameters
 at each context length. Both models print their parameter counts. Use the same
 seed, batch size, length, and step count to compare them on identical traces.
+
+Pass `--eval-traces 256` to score the trained model on 256 fresh register traces.
+Evaluation uses a separate generator seeded with the training seed plus one.
+The final line reports mean next-token loss and the number of correct ASK
+answers out of all scored answers. Both models see identical evaluation traces
+for the same seed, length and evaluation count.
