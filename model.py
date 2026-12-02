@@ -97,3 +97,43 @@ class Workers(nn.Module):
             past = torch.cat((past, block.reshape(batch, windows * slots, features)), 1)
             mask = torch.cat((mask, write_mask), 1)
         return torch.stack(outputs, 2).flatten(1, 2)[:, :length]
+
+
+class CausalBlock(nn.Module):
+    def __init__(self, width, heads, ff_width):
+        super().__init__()
+        self.heads = heads
+        self.norm = nn.LayerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width)
+        self.output = nn.Linear(width, width)
+        self.ff = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, ff_width),
+                                nn.GELU(), nn.Linear(ff_width, width))
+
+    def forward(self, x):
+        batch, length, width = x.shape
+        q, k, v = self.qkv(self.norm(x)).reshape(
+            batch, length, 3, self.heads, width // self.heads
+        ).permute(2, 0, 3, 1, 4).unbind(0)
+        attended = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        x = x + self.output(attended.transpose(1, 2).reshape_as(x))
+        return x + self.ff(x)
+
+
+class Transformer(nn.Module):
+    def __init__(self, vocab, context, width=256, heads=4, depth=4):
+        super().__init__()
+        self.token = nn.Embedding(vocab, width)
+        self.position = nn.Embedding(context, width)
+        self.readout = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, vocab))
+        # Workers each own embeddings and a readout. Spend the corresponding
+        # parameter difference on FFN units, each costing 2 * width + 1.
+        shared_params = sum(p.numel() for layer in (self.token, self.position, self.readout)
+                            for p in layer.parameters())
+        extra_units = round((depth - 1) * shared_params / (2 * width + 1))
+        each, remainder = divmod(extra_units, depth)
+        self.blocks = nn.Sequential(*(CausalBlock(width, heads, 4 * width + each + (i < remainder))
+                                      for i in range(depth)))
+
+    def forward(self, tokens):
+        positions = torch.arange(tokens.size(1), device=tokens.device)
+        return self.readout(self.blocks(self.token(tokens) + self.position(positions)))

@@ -4,7 +4,7 @@ import random
 import torch
 from torch.nn import functional as F
 
-from model import Workers
+from model import Transformer, Workers
 
 
 VOCAB = ['START', 'SET', 'ADD', 'SWAP', 'ASK', '=', ';', *'ABCD', *map(str, range(16))]
@@ -34,6 +34,7 @@ def trace(length, rng):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--model', choices=('workers', 'transformer'), default='workers')
     parser.add_argument('--steps', type=int, default=100)
     parser.add_argument('--length', type=int, default=128)
     parser.add_argument('--batch', type=int, default=2)
@@ -45,14 +46,19 @@ def main():
         parser.error('steps, length, batch and horizon must be positive')
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
-    model = Workers(len(VOCAB), context=args.length).to(args.device)
+    architecture = Workers if args.model == 'workers' else Transformer
+    model = architecture(len(VOCAB), context=args.length).to(args.device)
+    print(f'model={args.model} parameters={sum(p.numel() for p in model.parameters())}', flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
     for step in range(args.steps):
         data = torch.tensor([trace(args.length + 1, rng) for _ in range(args.batch)],
                             device=args.device)
         x, target = data[:, :-1], data[:, 1:]
-        _, writers, snapshot = model.rollout(x)
-        logits = model.force(x, writers, snapshot, args.horizon)
+        if args.model == 'workers':
+            _, writers, snapshot = model.rollout(x)
+            logits = model.force(x, writers, snapshot, args.horizon)
+        else:
+            logits = model(x)
         loss = F.cross_entropy(logits.flatten(0, 1), target.flatten())
         optimizer.zero_grad(set_to_none=True)
         loss.backward()

@@ -41,3 +41,12 @@ the sampled next token at each round. After the supplied prefix, every worker
 consumes the same sampled global token. Workers maintain distinct continuous
 state histories. The initial experiment uses supervised training and a fixed
 always-awake schedule.
+
+## Conventional baseline
+
+Submit `sbatch train.sbatch --model transformer` for the four-layer causal
+decoder. It uses width 256, four heads, and full-sequence teacher forcing.
+The feed-forward widths absorb the parameter budget used by the workers'
+separate embeddings and readouts, matching total size to within 256 parameters
+at each context length. Both models print their parameter counts. Use the same
+seed, batch size, length, and step count to compare them on identical traces.
