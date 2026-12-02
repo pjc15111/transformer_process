@@ -1,6 +1,6 @@
 #!/bin/bash -l
 #SBATCH --job-name=transformer-train
-#SBATCH --partition=general_gpu
+#SBATCH --partition=general-gpu
 #SBATCH --gres=gpu:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2

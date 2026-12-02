@@ -15,7 +15,7 @@ From the project root, submit the GPU training job with:
 sbatch train.sbatch
 ```
 
-The job requests one GPU on `general_gpu` for one hour and writes its training
+The job requests one GPU on `general-gpu` for one hour and writes its training
 log to `slurm-<jobid>.out`. To override training defaults, pass arguments after
 the script name, for example `sbatch train.sbatch --steps 500 --seed 2`.
 
