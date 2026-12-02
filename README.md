@@ -1,1 +1,39 @@
-# transformer_process
+# Transformer process
+
+From an HPC login shell with environment modules available, run:
+
+```bash
+./setup.sh
+```
+
+Setup loads `python/3.12`, creates `.venv-hpc`, and installs the PyTorch
+2.6.0 CUDA 12.4 wheel. If the cluster lists a patch-specific module name,
+set `PYTHON_MODULE` to that name before setup and use it in the job shell.
+On an allocated GPU, launch:
+
+```bash
+module load "${PYTHON_MODULE:-python/3.12}"
+.venv-hpc/bin/python train.py --device cuda --batch 2 --length 128 --horizon 3
+```
+
+On a local machine without environment modules, setup uses `.venv` and
+honors `PYTHON` and `PIP_INDEX_URL`.
+
+The starter configuration has four always-awake, independently parameterized,
+single-layer workers (width 256, four heads). At each public token, all four
+publish their input KVs before any reads. Each worker attends to those inputs
+and all workers' prior input and completed-state KVs. Four completed states
+commit together. One uniformly chosen worker per example and round supplies
+the categorical distribution for the next public token.
+
+Training generates fresh register-language traces and teacher-forces the public
+inputs. It records the writer choices and a detached KV snapshot, then scores
+the same writers with cross-entropy in parallel disjoint three-round windows.
+Gradients cross live state writes inside each window. Window boundaries truncate
+them. Training logs report next-token loss and correct ASK answers per minibatch.
+For free generation, call `model.rollout(prefix, steps=N)` where N includes
+the prefix rounds and fits the configured context. Its first return value holds
+the sampled next token at each round. After the supplied prefix, every worker
+consumes the same sampled global token. Workers maintain distinct continuous
+state histories. The initial experiment uses supervised training and a fixed
+always-awake schedule.

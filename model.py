@@ -1,0 +1,99 @@
+"""Synchronous transformer workers with a shared read view of their KV banks."""
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+class Worker(nn.Module):
+    def __init__(self, vocab, width, context):
+        super().__init__()
+        self.token = nn.Embedding(vocab, width)
+        self.position = nn.Embedding(context, width)
+        self.norm = nn.LayerNorm(width)
+        self.query = nn.Linear(width, width)
+        self.kv = nn.Linear(width, 2 * width)
+        self.output = nn.Linear(width, width)
+        self.ff = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 4 * width),
+                                nn.GELU(), nn.Linear(4 * width, width))
+        self.readout = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, vocab))
+
+
+class Workers(nn.Module):
+    def __init__(self, vocab, width=256, heads=4, count=4, context=512):
+        super().__init__()
+        if width % heads or min(heads, count, context) < 1:
+            raise ValueError("invalid head count, worker count or context")
+        self.workers = nn.ModuleList(Worker(vocab, width, context) for _ in range(count))
+        self.heads = heads
+        self.context = context
+
+    def step(self, token, pos, past, mask=None, groups=1):
+        # token and pos: [batch]. Each past round contributes input and state
+        # from every worker. All queries use the same immutable bank snapshot.
+        xs = [w.token(token) + w.position(pos) for w in self.workers]
+        inputs = torch.stack([w.kv(w.norm(x)) for w, x in zip(self.workers, xs)], 1)
+        packed = inputs.reshape(token.numel() // groups, groups * len(xs), -1)
+        bank = torch.cat((past, packed), 1) if past is not None else packed
+        batch, entries, _ = bank.shape
+        keys, values = [t.reshape(batch, entries, self.heads, -1).transpose(1, 2)
+                        for t in bank.chunk(2, -1)]
+        queries = torch.stack([w.query(w.norm(x)) for w, x in zip(self.workers, xs)], 1)
+        queries = queries.reshape(batch, groups * len(xs), self.heads, -1).transpose(1, 2)
+        mixed = F.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
+        mixed = mixed.transpose(1, 2).reshape(token.numel(), len(xs), -1)
+        states, logits = [], []
+        for i, (w, x) in enumerate(zip(self.workers, xs)):
+            y = x + w.output(mixed[:, i])
+            y = y + w.ff(y)
+            states.append(w.kv(w.norm(y)))
+            logits.append(w.readout(y))
+        writes = torch.cat((inputs, torch.stack(states, 1)), 1)
+        return torch.stack(logits, 1), writes
+
+    @torch.no_grad()
+    def rollout(self, tokens, steps=None):
+        """Teacher-force supplied prefix, then feed sampled global tokens back."""
+        batch, prefix = tokens.shape
+        length = prefix if steps is None else steps
+        if not 1 <= prefix <= length <= self.context:
+            raise ValueError("expected a nonempty prefix and length within context")
+        past = None
+        emitted, writers, writes = [], [], []
+        rows = torch.arange(batch, device=tokens.device)
+        for i in range(length):
+            x = tokens[:, i] if i < prefix else emitted[-1]
+            logits, block = self.step(x, torch.full_like(x, i), past)
+            writer = torch.randint(len(self.workers), (batch,), device=x.device)
+            sample = logits[rows, writer].softmax(-1).multinomial(1).squeeze(1)
+            emitted.append(sample)
+            writers.append(writer)
+            writes.append(block)
+            past = block if past is None else torch.cat((past, block), 1)
+        return torch.stack(emitted, 1), torch.stack(writers, 1), torch.stack(writes, 1)
+
+    def force(self, tokens, writers, snapshot, horizon=3):
+        """Replay all disjoint TBPTT windows in parallel, including a short tail."""
+        batch, length = tokens.shape
+        if horizon < 1:
+            raise ValueError("horizon must be positive")
+        horizon = min(horizon, length)
+        starts = torch.arange(0, length, horizon, device=tokens.device)
+        windows = starts.numel()
+        slots, features = snapshot.shape[-2:]
+        past = snapshot.detach()[:, :(windows - 1) * horizon].flatten(1, 2)
+        # Each query sees its frozen prefix and only its own window's live writes.
+        mask = torch.arange(past.size(1), device=tokens.device) < starts[:, None] * slots
+        same_window = torch.eye(windows, dtype=torch.bool, device=tokens.device)
+        input_mask = same_window.repeat_interleave(len(self.workers), dim=1)
+        write_mask = same_window.repeat_interleave(slots, dim=1)
+        outputs = []
+        rows = torch.arange(batch * windows, device=tokens.device)
+        for offset in range(horizon):
+            pos = (starts + offset).clamp_max(length - 1)
+            visible = torch.cat((mask, input_mask), 1).repeat_interleave(len(self.workers), dim=0)
+            logits, block = self.step(tokens[:, pos].reshape(-1), pos.repeat(batch),
+                                      past, visible, windows)
+            outputs.append(logits[rows, writers[:, pos].reshape(-1)].reshape(batch, windows, -1))
+            past = torch.cat((past, block.reshape(batch, windows * slots, features)), 1)
+            mask = torch.cat((mask, write_mask), 1)
+        return torch.stack(outputs, 2).flatten(1, 2)[:, :length]
