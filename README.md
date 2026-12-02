@@ -9,12 +9,15 @@ From an HPC login shell with environment modules available, run:
 Setup loads `python/3.12`, creates `.venv-hpc`, and installs the PyTorch
 2.6.0 CUDA 12.4 wheel. If the cluster lists a patch-specific module name,
 set `PYTHON_MODULE` to that name before setup and use it in the job shell.
-On an allocated GPU, launch:
+From the project root, submit the GPU training job with:
 
 ```bash
-module load "${PYTHON_MODULE:-python/3.12}"
-.venv-hpc/bin/python train.py --device cuda --batch 2 --length 128 --horizon 3
+sbatch train.sbatch
 ```
+
+The job requests one GPU on `general_gpu` for one hour and writes its training
+log to `slurm-<jobid>.out`. To override training defaults, pass arguments after
+the script name, for example `sbatch train.sbatch --steps 500 --seed 2`.
 
 On a local machine without environment modules, setup uses `.venv` and
 honors `PYTHON` and `PIP_INDEX_URL`.

@@ -1,3 +1,10 @@
 .venv/
 __pycache__/
 .venv-hpc/
+
+# Local agent and environment directories
+/.agent-shell/
+/.agent/
+/.agents/
+/.codex/
+/.aws/
