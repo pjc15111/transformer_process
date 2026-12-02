@@ -10,6 +10,7 @@ class Worker(nn.Module):
         self.token = nn.Embedding(vocab, width)
         self.position = nn.Embedding(context, width)
         self.norm = nn.LayerNorm(width)
+        self.initial_state = nn.Parameter(torch.randn(width))
         self.query = nn.Linear(width, width)
         self.kv = nn.Linear(width, 2 * width)
         self.output = nn.Linear(width, width)
@@ -27,7 +28,10 @@ class Workers(nn.Module):
         self.heads = heads
         self.context = context
 
-    def step(self, token, pos, past, mask=None, groups=1):
+    def initial_states(self, batch):
+        return torch.stack([w.initial_state for w in self.workers]).expand(batch, -1, -1)
+
+    def step(self, token, pos, past, previous, mask=None, groups=1):
         # token and pos: [batch]. Each past round contributes input and state
         # from every worker. All queries use the same immutable bank snapshot.
         xs = [w.token(token) + w.position(pos) for w in self.workers]
@@ -37,18 +41,19 @@ class Workers(nn.Module):
         batch, entries, _ = bank.shape
         keys, values = [t.reshape(batch, entries, self.heads, -1).transpose(1, 2)
                         for t in bank.chunk(2, -1)]
-        queries = torch.stack([w.query(w.norm(x)) for w, x in zip(self.workers, xs)], 1)
+        queries = torch.stack([w.query(w.norm(previous[:, i])) for i, w in enumerate(self.workers)], 1)
         queries = queries.reshape(batch, groups * len(xs), self.heads, -1).transpose(1, 2)
         mixed = F.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
         mixed = mixed.transpose(1, 2).reshape(token.numel(), len(xs), -1)
-        states, logits = [], []
+        states, state_kvs, logits = [], [], []
         for i, (w, x) in enumerate(zip(self.workers, xs)):
             y = x + w.output(mixed[:, i])
             y = y + w.ff(y)
-            states.append(w.kv(w.norm(y)))
+            states.append(y)
+            state_kvs.append(w.kv(w.norm(y)))
             logits.append(w.readout(y))
-        writes = torch.cat((inputs, torch.stack(states, 1)), 1)
-        return torch.stack(logits, 1), writes
+        writes = torch.cat((inputs, torch.stack(state_kvs, 1)), 1)
+        return torch.stack(logits, 1), writes, torch.stack(states, 1)
 
     @torch.no_grad()
     def rollout(self, tokens, steps=None):
@@ -58,16 +63,18 @@ class Workers(nn.Module):
         if not 1 <= prefix <= length <= self.context:
             raise ValueError("expected a nonempty prefix and length within context")
         past = None
-        emitted, writes = [], []
+        previous = self.initial_states(batch)
+        emitted, writes, states = [], [], []
         writers = tokens.new_zeros((batch, length), dtype=torch.long)
         for i in range(length):
             x = tokens[:, i] if i < prefix else emitted[-1]
-            logits, block = self.step(x, torch.full_like(x, i), past)
+            logits, block, previous = self.step(x, torch.full_like(x, i), past, previous)
+            states.append(previous)
             sample = logits[:, 0].softmax(-1).multinomial(1).squeeze(1)
             emitted.append(sample)
             writes.append(block)
             past = block if past is None else torch.cat((past, block), 1)
-        return torch.stack(emitted, 1), writers, torch.stack(writes, 1)
+        return torch.stack(emitted, 1), writers, (torch.stack(writes, 1), torch.stack(states, 1))
 
     def force(self, tokens, writers, snapshot, horizon=3):
         """Replay all disjoint TBPTT windows in parallel, including a short tail."""
@@ -77,8 +84,13 @@ class Workers(nn.Module):
         horizon = min(horizon, length)
         starts = torch.arange(0, length, horizon, device=tokens.device)
         windows = starts.numel()
-        slots, features = snapshot.shape[-2:]
-        past = snapshot.detach()[:, :(windows - 1) * horizon].flatten(1, 2)
+        kv, states = snapshot
+        slots, features = kv.shape[-2:]
+        # The first window learns its initial state. Later windows start from
+        # the detached worker outputs immediately before their first position.
+        previous = torch.cat((self.initial_states(batch)[:, None],
+                              states.detach()[:, starts[1:] - 1]), dim=1).flatten(0, 1)
+        past = kv.detach()[:, :(windows - 1) * horizon].flatten(1, 2)
         # Each query sees its frozen prefix and only its own window's live writes.
         mask = torch.arange(past.size(1), device=tokens.device) < starts[:, None] * slots
         same_window = torch.eye(windows, dtype=torch.bool, device=tokens.device)
@@ -89,8 +101,8 @@ class Workers(nn.Module):
         for offset in range(horizon):
             pos = (starts + offset).clamp_max(length - 1)
             visible = torch.cat((mask, input_mask), 1).repeat_interleave(len(self.workers), dim=0)
-            logits, block = self.step(tokens[:, pos].reshape(-1), pos.repeat(batch),
-                                      past, visible, windows)
+            logits, block, previous = self.step(tokens[:, pos].reshape(-1), pos.repeat(batch),
+                                                past, previous, visible, windows)
             outputs.append(logits[rows, writers[:, pos].reshape(-1)].reshape(batch, windows, -1))
             past = torch.cat((past, block.reshape(batch, windows * slots, features)), 1)
             mask = torch.cat((mask, write_mask), 1)
@@ -127,7 +139,8 @@ class Transformer(nn.Module):
         # parameter difference on FFN units, each costing 2 * width + 1.
         shared_params = sum(p.numel() for layer in (self.token, self.position, self.readout)
                             for p in layer.parameters())
-        extra_units = round((depth - 1) * shared_params / (2 * width + 1))
+        extra_params = (depth - 1) * shared_params + depth * width  # worker initial states
+        extra_units = round(extra_params / (2 * width + 1))
         each, remainder = divmod(extra_units, depth)
         self.blocks = nn.Sequential(*(CausalBlock(width, heads, 4 * width + each + (i < remainder))
                                       for i in range(depth)))

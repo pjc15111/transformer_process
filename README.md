@@ -27,11 +27,12 @@ The starter configuration has four always-awake, independently parameterized,
 single-layer workers (width 256, four heads). At each public token, all four
 publish their input KVs before any reads. Each worker attends to those inputs
 and all workers' prior input and completed-state KVs. Four completed states
-commit together. Worker 0 always supplies
+commit together. Each worker forms its next query from its own previous
+post-feed-forward hidden state, starting with a learned initial vector. Worker 0 always supplies
 the categorical distribution for the next public token.
 
 Training generates fresh register-language traces and teacher-forces the public
-inputs. It records a detached KV snapshot, then scores
+inputs. It records detached KVs and worker hidden states, then scores
 the fixed public writer with cross-entropy in parallel disjoint three-round windows.
 Gradients cross live state writes inside each window. Window boundaries truncate
 them. Training logs report next-token loss and correct ASK answers per minibatch.
