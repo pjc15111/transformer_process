@@ -25,20 +25,13 @@ class Workers(nn.Module):
         if width % heads or min(heads, count, context) < 1:
             raise ValueError("invalid head count, worker count or context")
         self.workers = nn.ModuleList(Worker(vocab, width, context) for _ in range(count))
-        self.firing_order = (3, 2, 3, 2, 1, 3, 2, 1, 0) if count == 4 else tuple(reversed(range(count)))
-        # At token start, number last round's firing slots -len(order)..-1.
-        last = {worker: j - len(self.firing_order) for j, worker in enumerate(self.firing_order)}
-        self.recent_lengths = []
-        for j, worker in enumerate(self.firing_order, start=count):
-            self.recent_lengths.append(j - last[worker] - 1)
-            last[worker] = j
         self.heads = heads
         self.context = context
 
     def initial_states(self, batch):
         return torch.stack([w.initial_state for w in self.workers]).expand(batch, -1, -1)
 
-    def step(self, token, pos, past, previous, mask=None, groups=1, previous_block=None):
+    def step(self, token, pos, past, previous, mask=None, groups=1):
         # token and pos: [batch]. Each past round contributes input and state
         # from every worker. Groups are independent replay windows.
         xs = [w.token(token) + w.position(pos) for w in self.workers]
@@ -48,50 +41,28 @@ class Workers(nn.Module):
         batch = bank.size(0)
         # Each appended state has one entry per window in window order.
         same_window = torch.eye(groups, dtype=torch.bool, device=token.device) if mask is not None else None
-        states = list(previous.unbind(1))
-        state_kvs = []
-        if previous_block is None and past is not None:
-            previous_block = past[:, -(len(xs) + len(self.firing_order)):]
-        recent = inputs if previous_block is None else torch.cat((previous_block, inputs), 1)
-        current_slots = len(xs)
-        for i, interval in zip(self.firing_order, self.recent_lengths):
+        states, state_kvs, logits = [], [], []
+        for i in reversed(range(len(self.workers))):
             w = self.workers[i]
-            query = w.query(w.norm(states[i]))
-            # Keep each replay window local for the first read. Exclude the
-            # worker's own last firing, even when it occurred one token ago.
-            interval_bank = recent[:, -interval:]
-            interval_keys, interval_values = [
-                t.reshape(token.numel(), interval_bank.size(1), self.heads, -1).transpose(1, 2)
-                for t in interval_bank.chunk(2, -1)
-            ]
-            q = query.reshape(token.numel(), self.heads, 1, -1)
-            recent_mask = None
-            if interval_bank.size(1) > current_slots:
-                # The first token has no prior round; its replay prefix is padding.
-                in_current = torch.arange(interval_bank.size(1), device=pos.device) >= interval_bank.size(1) - current_slots
-                recent_mask = ((pos[:, None] > 0) | in_current)[:, None, None, :]
-            summary = F.scaled_dot_product_attention(q, interval_keys, interval_values,
-                                                     attn_mask=recent_mask)
-            query = summary.reshape(batch, groups, self.heads, -1).transpose(1, 2)
+            query = w.query(w.norm(previous[:, i]))
+            query = query.reshape(batch, groups, self.heads, -1).transpose(1, 2)
             keys, values = [t.reshape(batch, bank.size(1), self.heads, -1).transpose(1, 2)
                             for t in bank.chunk(2, -1)]
             mixed = F.scaled_dot_product_attention(query, keys, values, attn_mask=mask)
             y = xs[i] + w.output(mixed.transpose(1, 2).reshape_as(xs[i]))
             y = y + w.ff(y)
             state_kv = w.kv(w.norm(y))
-            states[i] = y
+            states.append(y)
             state_kvs.append(state_kv)
+            logits.append(w.readout(y))
             if i:
-                recent = torch.cat((recent, state_kv[:, None]), 1)
-                current_slots += 1
                 bank = torch.cat((bank, state_kv.reshape(batch, groups, -1)), 1)
                 if mask is not None:
                     mask = torch.cat((mask, same_window), 1)
 
-        # Cache every firing, but carry only each worker's latest state forward.
-        writes = torch.cat((inputs, torch.stack(state_kvs, 1)), 1)
-        logits = [w.readout(y) for w, y in zip(self.workers, states)]
-        return torch.stack(logits, 1), writes, torch.stack(states, 1)
+        # Restore worker-ID order in caches, recurrent states and public logits.
+        writes = torch.cat((inputs, torch.stack(state_kvs[::-1], 1)), 1)
+        return torch.stack(logits[::-1], 1), writes, torch.stack(states[::-1], 1)
 
     @torch.no_grad()
     def rollout(self, tokens, steps=None):
@@ -128,7 +99,6 @@ class Workers(nn.Module):
         # the detached worker outputs immediately before their first position.
         previous = torch.cat((self.initial_states(batch)[:, None],
                               states.detach()[:, starts[1:] - 1]), dim=1).flatten(0, 1)
-        previous_block = kv.detach()[:, (starts - 1).clamp_min(0)].flatten(0, 1)
         past = kv.detach()[:, :(windows - 1) * horizon].flatten(1, 2)
         # Each query sees its frozen prefix and only its own window's live writes.
         mask = torch.arange(past.size(1), device=tokens.device) < starts[:, None] * slots
@@ -141,8 +111,7 @@ class Workers(nn.Module):
             pos = (starts + offset).clamp_max(length - 1)
             visible = torch.cat((mask, input_mask), 1)
             logits, block, previous = self.step(tokens[:, pos].reshape(-1), pos.repeat(batch),
-                                                past, previous, visible, windows, previous_block)
-            previous_block = block
+                                                past, previous, visible, windows)
             outputs.append(logits[rows, writers[:, pos].reshape(-1)].reshape(batch, windows, -1))
             past = torch.cat((past, block.reshape(batch, windows * slots, features)), 1)
             mask = torch.cat((mask, write_mask), 1)
