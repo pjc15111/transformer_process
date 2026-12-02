@@ -1,4 +1,4 @@
-"""Synchronous transformer workers with a shared read view of their KV banks."""
+"""Ordered transformer workers with shared attention over their KV banks."""
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -33,27 +33,36 @@ class Workers(nn.Module):
 
     def step(self, token, pos, past, previous, mask=None, groups=1):
         # token and pos: [batch]. Each past round contributes input and state
-        # from every worker. All queries use the same immutable bank snapshot.
+        # from every worker. Groups are independent replay windows.
         xs = [w.token(token) + w.position(pos) for w in self.workers]
         inputs = torch.stack([w.kv(w.norm(x)) for w, x in zip(self.workers, xs)], 1)
         packed = inputs.reshape(token.numel() // groups, groups * len(xs), -1)
         bank = torch.cat((past, packed), 1) if past is not None else packed
-        batch, entries, _ = bank.shape
-        keys, values = [t.reshape(batch, entries, self.heads, -1).transpose(1, 2)
-                        for t in bank.chunk(2, -1)]
-        queries = torch.stack([w.query(w.norm(previous[:, i])) for i, w in enumerate(self.workers)], 1)
-        queries = queries.reshape(batch, groups * len(xs), self.heads, -1).transpose(1, 2)
-        mixed = F.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
-        mixed = mixed.transpose(1, 2).reshape(token.numel(), len(xs), -1)
+        batch = bank.size(0)
+        # Each appended state has one entry per window in window order.
+        same_window = torch.eye(groups, dtype=torch.bool, device=token.device) if mask is not None else None
         states, state_kvs, logits = [], [], []
-        for i, (w, x) in enumerate(zip(self.workers, xs)):
-            y = x + w.output(mixed[:, i])
+        for i in reversed(range(len(self.workers))):
+            w = self.workers[i]
+            query = w.query(w.norm(previous[:, i]))
+            query = query.reshape(batch, groups, self.heads, -1).transpose(1, 2)
+            keys, values = [t.reshape(batch, bank.size(1), self.heads, -1).transpose(1, 2)
+                            for t in bank.chunk(2, -1)]
+            mixed = F.scaled_dot_product_attention(query, keys, values, attn_mask=mask)
+            y = xs[i] + w.output(mixed.transpose(1, 2).reshape_as(xs[i]))
             y = y + w.ff(y)
+            state_kv = w.kv(w.norm(y))
             states.append(y)
-            state_kvs.append(w.kv(w.norm(y)))
+            state_kvs.append(state_kv)
             logits.append(w.readout(y))
-        writes = torch.cat((inputs, torch.stack(state_kvs, 1)), 1)
-        return torch.stack(logits, 1), writes, torch.stack(states, 1)
+            if i:
+                bank = torch.cat((bank, state_kv.reshape(batch, groups, -1)), 1)
+                if mask is not None:
+                    mask = torch.cat((mask, same_window), 1)
+
+        # Restore worker-ID order in caches, recurrent states and public logits.
+        writes = torch.cat((inputs, torch.stack(state_kvs[::-1], 1)), 1)
+        return torch.stack(logits[::-1], 1), writes, torch.stack(states[::-1], 1)
 
     @torch.no_grad()
     def rollout(self, tokens, steps=None):
@@ -100,7 +109,7 @@ class Workers(nn.Module):
         rows = torch.arange(batch * windows, device=tokens.device)
         for offset in range(horizon):
             pos = (starts + offset).clamp_max(length - 1)
-            visible = torch.cat((mask, input_mask), 1).repeat_interleave(len(self.workers), dim=0)
+            visible = torch.cat((mask, input_mask), 1)
             logits, block, previous = self.step(tokens[:, pos].reshape(-1), pos.repeat(batch),
                                                 past, previous, visible, windows)
             outputs.append(logits[rows, writers[:, pos].reshape(-1)].reshape(batch, windows, -1))
