@@ -1,15 +1,16 @@
 # Transformer process
 
-From an HPC login shell with environment modules available, run:
+From the project root on the HPC login node, submit setup to a GPU compute node:
 
 ```bash
-./setup.sh
+sbatch setup.sbatch
 ```
 
 Setup loads `python/3.12`, creates `.venv-hpc`, and installs the PyTorch
 2.6.0 CUDA 12.4 wheel. If the cluster lists a patch-specific module name,
 set `PYTHON_MODULE` to that name before setup and use it in the job shell.
-From the project root, submit the GPU training job with:
+Setup reuses installed packages and checks a CUDA tensor operation. After setup
+succeeds (see `slurm-<jobid>.out`), submit the training job:
 
 ```bash
 sbatch train.sbatch
