@@ -58,18 +58,16 @@ class Workers(nn.Module):
         if not 1 <= prefix <= length <= self.context:
             raise ValueError("expected a nonempty prefix and length within context")
         past = None
-        emitted, writers, writes = [], [], []
-        rows = torch.arange(batch, device=tokens.device)
+        emitted, writes = [], []
+        writers = tokens.new_zeros((batch, length), dtype=torch.long)
         for i in range(length):
             x = tokens[:, i] if i < prefix else emitted[-1]
             logits, block = self.step(x, torch.full_like(x, i), past)
-            writer = torch.randint(len(self.workers), (batch,), device=x.device)
-            sample = logits[rows, writer].softmax(-1).multinomial(1).squeeze(1)
+            sample = logits[:, 0].softmax(-1).multinomial(1).squeeze(1)
             emitted.append(sample)
-            writers.append(writer)
             writes.append(block)
             past = block if past is None else torch.cat((past, block), 1)
-        return torch.stack(emitted, 1), torch.stack(writers, 1), torch.stack(writes, 1)
+        return torch.stack(emitted, 1), writers, torch.stack(writes, 1)
 
     def force(self, tokens, writers, snapshot, horizon=3):
         """Replay all disjoint TBPTT windows in parallel, including a short tail."""

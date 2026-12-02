@@ -27,12 +27,12 @@ The starter configuration has four always-awake, independently parameterized,
 single-layer workers (width 256, four heads). At each public token, all four
 publish their input KVs before any reads. Each worker attends to those inputs
 and all workers' prior input and completed-state KVs. Four completed states
-commit together. One uniformly chosen worker per example and round supplies
+commit together. Worker 0 always supplies
 the categorical distribution for the next public token.
 
 Training generates fresh register-language traces and teacher-forces the public
-inputs. It records the writer choices and a detached KV snapshot, then scores
-the same writers with cross-entropy in parallel disjoint three-round windows.
+inputs. It records a detached KV snapshot, then scores
+the fixed public writer with cross-entropy in parallel disjoint three-round windows.
 Gradients cross live state writes inside each window. Window boundaries truncate
 them. Training logs report next-token loss and correct ASK answers per minibatch.
 For free generation, call `model.rollout(prefix, steps=N)` where N includes
