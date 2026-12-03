@@ -118,7 +118,7 @@ class Search:
                     total=torch.zeros(len(f)), children={}, dirs=directions, lengths=lengths,
                     forecasts=forecasts, actions=actions)
 
-    def step(self, grad, loss, measure, mode):
+    def step(self, grad, loss, measure, mode, execution="first"):
         self.step_metrics = "chosen_experts=none value_labels=0"
         if grad.norm() < 1e-10:
             return torch.zeros_like(grad)
@@ -174,19 +174,31 @@ class Search:
             for parent, action, parent_cost in path:
                 parent['visits'][action] += 1
                 parent['total'][action] += parent_cost - state.loss
-        most = root['visits'] == root['visits'].max()
-        returns = root['total']/root['visits'].clamp_min(1)
-        selected = returns.masked_fill(~most, -torch.inf).argmax().item()
-        move = root['lengths'][selected]*root['dirs'][selected]
+        # Follow visited children only. A tie in visits goes to higher mean gain.
+        node = root
+        records = []
+        while node is not None:
+            most = node['visits'] == node['visits'].max()
+            returns = node['total']/node['visits'].clamp_min(1)
+            edge = returns.masked_fill(~most, -torch.inf).argmax().item()
+            if not records:
+                selected = edge
+            records.append(node['actions'][edge])
+            end_state, node = node['children'][edge]
+            if execution == 'first':
+                break
+        move = end_state.offset
         logits, values = self.heads(self.encoder(root['features'])).T
         objective = -(logits+root['offset']).log_softmax(0)[selected]
         action = root['actions'][selected]
         names = ('gradient', *(f'adams{order:g}' for order in ORDERS))
-        mixture = '+'.join(f'{name}:{float(weight):g}' for name,weight in zip(names,action[:5]) if weight)
+        def mixture(record):
+            return '+'.join(f'{name}:{float(weight):g}' for name,weight in zip(names,record[:5]) if weight)
+        route = '/'.join(f'{mixture(r)}@{math.exp(r[5].item()):g}' for r in records)
         predicted_action = root['prior'].argmax().item()
         prior_only = root['offset'].softmax(0)
         self.step_metrics = (
-            f'chosen_experts={mixture} multiplier={math.exp(action[5].item()):g} '
+            f'executed_route={route} chosen_experts={mixture(action)} multiplier={math.exp(action[5].item()):g} '
             f'policy_top1={int(predicted_action == selected)} policy_nll={objective.item():.6g} '
             f'prior_top1={int(prior_only.argmax().item() == selected)} '
             f'prior_nll={-prior_only[selected].log().item():.6g}')
@@ -194,7 +206,8 @@ class Search:
             # Only executed actions get measured targets. At depth D, the
             # current real minibatch loss completes the label from D moves ago.
             self.pending_actions.append((root['features'][selected].clone(), loss, root['value'][selected].clone()))
-            if len(self.pending_actions) > self.depth:
+            delay = 1 if execution == 'leaf' else self.depth
+            if len(self.pending_actions) > delay:
                 features, initial_loss, issued = self.pending_actions.pop(0)
                 predictions = self.heads(self.encoder(features))[1:2]
                 targets = predictions.new_tensor([initial_loss-loss])
@@ -220,16 +233,17 @@ class Search:
         objective.backward()
         self.opt.step()
         self.updates += 1
-        record = root['actions'][selected].clone()
-        record[-1] = 0
-        self.actions = .5*(self.actions+record)
+        for index, action_record in enumerate(records):
+            record = action_record.clone()
+            record[-1] = float(index+1 < len(records))
+            self.actions = .5*(self.actions+record)
         self.previous = grad,move
         return move
 
 
 def run(args, data, mode):
     torch.manual_seed(args.seed)
-    print(f'{mode} seed={args.seed} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
+    print(f'{mode} seed={args.seed} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
@@ -287,7 +301,7 @@ def run(args, data, mode):
         if mode == 'path':
             move = baseline.step(grad, loss.item())
         else:
-            move = search.step(grad,loss.item(),measure,mode)
+            move = search.step(grad,loss.item(),measure,mode,args.execution)
         if not torch.isfinite(move).all():
             raise FloatingPointError(f'nonfinite {mode} move at update {step+1}')
         with torch.no_grad():
@@ -323,10 +337,13 @@ if __name__=='__main__':
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
+    p.add_argument('--execution', choices=('first','leaf'), default='first')
     p.add_argument('--gradient-bias-steps', type=int, default=100, help='fade initial downhill policy bias over this many updates')
     p.add_argument('--epochs', type=int, help='train on complete shuffled passes instead of a step budget')
     p.add_argument('--seconds', type=int, default=0, help='training wall-time budget (0 uses only --steps)')
     args = p.parse_args()
+    if args.mode == 'path' and args.execution == 'leaf':
+        p.error('leaf execution requires tree search')
     if args.gradient_bias_steps < 0:
         p.error('--gradient-bias-steps must be nonnegative')
     if args.epochs is not None and (args.epochs < 1 or args.seconds):
