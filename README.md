@@ -169,3 +169,18 @@ Each array element writes `cifar-cpu-JOBID_INDEX.out` and `.err`; each case
 writes `results/cifar-cpu-expanded/CASE/progress.log` and `epochs.csv`.
 Run `.venv-hpc/bin/python cifar_cpu_sweep.py --summary` to count finished
 runs and write `summary.csv` for configurations with all four seeds.
+
+### Parallel CPU beam search
+
+Submit `sbatch cifar_beam.sbatch` to compare a three-level Adams beam at
+widths 4 and 8, orders 0.5 and 1, and real leaf reranking every 20 updates
+or disabled. The 24 array elements use 16 CPUs each. Sibling forecasts are
+batched matrix operations; the CNN scores finalists with batched functional
+forwards and independent BatchNorm buffers. Actions follow predicted downhill,
+blend with the last real displacement, or maintain the initial ray. Stopping
+early selects a shorter move. The straight and zero controls enter the final
+choice. The selected leaf's whole displacement is applied once.
+Scores for all finalists on a probe use the same separate training batch.
+Reported probe regret is relative to the evaluated shortlist on that batch;
+validation loss, accuracy, forward counts, and elapsed time are the external
+comparison. Each completed case writes `results/cifar-adams-beam/CASE/epochs.csv`.

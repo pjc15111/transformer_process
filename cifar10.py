@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from adams_search import AdamsSearch, leaf_losses
 from adams_rollout import AdamsRollout
 from distance_rollout import DistanceRollout
 from path_alpha import PowerLawSolver
@@ -73,7 +74,7 @@ def evaluate(model, data, ids):
     return loss / len(ids), correct / len(ids)
 
 
-def train_case(train, test, method, rate, seed, epochs, batch_size, output, test_final=True, schedule="constant", substeps=4, model=None, bank=None, progress=None, fractional_order=1., learn_order=False, tolerance=.1):
+def train_case(train, test, method, rate, seed, epochs, batch_size, output, test_final=True, schedule="constant", substeps=4, model=None, bank=None, progress=None, fractional_order=1., learn_order=False, tolerance=.1, search_width=4, search_depth=3, probe_every=20):
     if model is None:
         torch.manual_seed(seed)
         model = classifier()
@@ -84,6 +85,12 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
     valid, training = split[:5000], split[5000:]
     if method == 'adam':
         opt = torch.optim.Adam(params, lr=rate)
+    elif method == 'beam':
+        opt = AdamsSearch(search_width,search_depth,fractional_order)
+        opt.factor = rate
+        if probe_every < 0:
+            raise ValueError('probe_every must be nonnegative')
+        updates = 0
     elif method in ('ab','abm'):
         opt = AdamsRollout(method,fractional_order,learn_order,tolerance)
         opt.factor = rate
@@ -104,6 +111,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
         fields.append('substeps')
     if method in ('ab','abm'):
         fields.extend(['initial_q','learn_order','tolerance',*opt.metrics()])
+    if method == 'beam':
+        fields.extend(['order','width','depth','probe_every',*opt.metrics()])
     with output.open('x', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -133,7 +142,21 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
                     opt.step()
                 else:
                     grad = torch.cat([p.grad.reshape(-1) for p in params])
-                    move = opt.step(grad, loss.item())
+                    if method == 'beam':
+                        updates += 1
+                        score = None
+                        if probe_every and updates % probe_every == 0:
+                            # A separate batch from the training split, shared by
+                            # every finalist. No validation/test examples enter search.
+                            if len(batches)<2:
+                                raise ValueError('beam probes require at least two training batches')
+                            probe = batches[(batch_no-1+len(batches)//2) % len(batches)]
+                            px, py = images(train[0][probe]), train[1][probe]
+                            def score(moves):
+                                return leaf_losses(model,moves,px,py)
+                        move = opt.search(grad,loss.item(),score)
+                    else:
+                        move = opt.step(grad, loss.item())
                     with torch.no_grad():
                         for p, delta in zip(params, move.split(sizes)):
                             p.add_(delta.reshape_as(p))
@@ -155,6 +178,9 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
                 row['substeps'] = substeps
             if method in ('ab','abm'):
                 row.update(initial_q=fractional_order,learn_order=learn_order,tolerance=tolerance,**opt.metrics())
+            if method == 'beam':
+                row.update(order=fractional_order,width=search_width,depth=search_depth,
+                           probe_every=probe_every,**opt.metrics())
             writer.writerow(row)
             stream.flush()
             print(method, rate, seed, epoch, f'val_loss={vl:.4f} acc={va:.2%}', flush=True)
