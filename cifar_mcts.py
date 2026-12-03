@@ -1,0 +1,261 @@
+"""CPU CIFAR pilot comparing endpoint probes with measured rollout transitions."""
+import argparse
+import math
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.func import functional_call
+
+from adams_rollout import coefficients
+from adams_search import unit
+from path_alpha import PowerLawSolver
+from cifar10 import classifier, evaluate, images, load_data
+
+
+ORDERS = (.25, .5, .75, 1.)
+PURE = torch.eye(5)
+MIX = torch.stack([*PURE, *((PURE[i]+PURE[i+1])/2 for i in range(1,4)),
+                   *((PURE[0]+PURE[i])/2 for i in range(1,5))])
+FACTORS = (1, 4, 16)
+
+
+@dataclass
+class State:
+    offset: torch.Tensor
+    gradient: torch.Tensor
+    loss: float
+    records: tuple  # (actual or simulated displacement, gradient change)
+    actions: torch.Tensor  # exponentially weighted mixture, log multiplier, simulated flag
+
+
+class Search:
+    def __init__(self, seed, simulations, depth):
+        self.rng = torch.Generator().manual_seed(seed)
+        self.simulations = simulations
+        self.depth = depth
+        self.encoder = nn.Sequential(nn.Linear(19, 24), nn.Tanh())
+        self.heads = nn.Linear(24, 2)
+        nn.init.zeros_(self.heads.weight)
+        nn.init.zeros_(self.heads.bias)
+        self.value_examples = 0
+        self.absolute_error = 0.
+        self.persistence_error = 0.
+        self.opt = torch.optim.Adam([*self.encoder.parameters(), *self.heads.parameters()], lr=.001)
+        self.records = ()
+        self.actions = torch.zeros(7)
+        self.previous = None
+
+    def expand(self, s, remaining):
+        g = s.gradient
+        down = -unit(g)
+        norm = g.norm()
+        field = 10 * down
+        nodes = torch.zeros(1, dtype=torch.float64)
+        rates = g.new_empty(0, len(g))
+        if s.records:
+            moves, changes = (torch.stack(seq) for seq in zip(*s.records))
+            sizes = moves.norm(dim=1).clamp_min(1e-10)
+            ages = sizes.flip([0]).cumsum(0).flip([0])
+            weights = ages.pow(-.25)
+            weights /= weights.sum()
+            proj = moves @ down
+            field = ((weights*proj) @ changes + .001*down) / ((weights*proj.square()).sum()+.0001)
+            nodes = torch.cat((-ages.double(), nodes))
+            rates = changes / sizes[:,None]
+        curvature = down.dot(field).clamp_min(5.)
+        h = max((norm/curvature).item(), 1e-10)
+        features, directions, lengths, forecasts, actions = [], [], [], [], []
+        for factor in FACTORS:
+            length = h*factor
+            table = torch.stack([coefficients(nodes,length,q,False)[:-1] for q in ORDERS]).float()
+            predicted = g + table[:,:-1] @ rates + table[:,-1:] * field
+            experts = torch.cat((down[None], -unit(predicted)))
+            dirs = unit(MIX @ experts)
+            # Collapse identical rays within each distance, including cold starts.
+            keep = []
+            for i, direction in enumerate(dirs):
+                if direction.norm() < .5 or any((direction-dirs[j]).norm() < 1e-5 for j in keep):
+                    continue
+                keep.append(i)
+                action = torch.cat((MIX[i], g.new_tensor([math.log(factor), 1.])))
+                features.append(torch.cat((s.actions, action[:6], g.new_tensor([
+                    s.loss, math.log1p(norm.item()), math.log(h), direction.dot(down).item(),
+                    remaining/self.depth, (predicted.mean(0) @ direction * length).asinh().item()]))))
+                directions.append(direction)
+                lengths.append(length)
+                # Gradient forecast along the chosen ray, using a ridge secant fit.
+                if s.records:
+                    p = moves @ direction
+                    response = ((weights*p) @ changes + .001*direction)/((weights*p.square()).sum()+.0001)
+                else:
+                    response = 10*direction
+                forecasts.append(g + (table[:,:-1] @ rates + table[:,-1:]*response).mean(0))
+                actions.append(action)
+        f = torch.stack(features)
+        logits, values = self.heads(self.encoder(f)).detach().T
+        return dict(features=f, prior=logits.softmax(0), value=values, visits=torch.zeros(len(f)),
+                    total=torch.zeros(len(f)), children={}, dirs=directions, lengths=lengths,
+                    forecasts=forecasts, actions=actions)
+
+    def step(self, grad, loss, measure, mode):
+        if grad.norm() < 1e-10:
+            return torch.zeros_like(grad)
+        if self.previous is not None:
+            old, move = self.previous
+            self.records = (*self.records[-19:], (move, grad-old))
+        zero = torch.zeros_like(grad)
+        base, _ = measure(zero, False)
+        endpoint_examples = []
+        root_state = State(zero, grad, loss, self.records, self.actions)
+        root = self.expand(root_state, self.depth)
+        # Guarantee several distinct root trials before PUCT allocates revisits.
+        trials = min(len(root['prior']), max(1, self.simulations//2))
+        opening = torch.multinomial(root['prior'], trials, replacement=False, generator=self.rng)
+        for simulation in range(self.simulations):
+            state, node = root_state, root
+            path = []
+            rollout = False
+            for level in range(self.depth):
+                counts = node['visits']
+                if level == 0 and simulation < trials:
+                    a = opening[simulation].item()
+                elif rollout:
+                    a = torch.multinomial(node['prior'], 1, generator=self.rng).item()
+                else:
+                    q = torch.where(counts>0, node['total']/counts.clamp_min(1), node['value'])
+                    priority = q + node['prior'] * (1+counts.sum()).sqrt()/(1+counts)
+                    a = priority.argmax().item()
+                path.append((node, a, base if level == 0 else state.loss))
+                cached = node['children'].get(a)
+                if cached is None:
+                    rollout = True
+                    delta = node['lengths'][a]*node['dirs'][a]
+                    offset = state.offset+delta
+                    future = node['forecasts'][a]
+                    terminal = level+1==self.depth
+                    if mode!='endpoint' or terminal:
+                        cost, measured = measure(offset, mode!='endpoint' and not terminal)
+                        if terminal:
+                            endpoint_examples.append((path[0][1], base - cost))
+                        if measured is not None:
+                            future = measured
+                    else:
+                        cost = state.loss + (.5*(state.gradient+future)).dot(delta).item()
+                    record = node['actions'][a].clone()
+                    record[-1] = float(mode=='endpoint')
+                    child = State(offset,future,cost,(*state.records[-19:],(delta,future-state.gradient)),
+                                  .5*(state.actions+record))
+                    subtree = None if terminal else self.expand(child,self.depth-level-1)
+                    cached = child,subtree
+                    node['children'][a] = cached
+                state,node = cached
+            for parent, action, parent_cost in path:
+                parent['visits'][action] += 1
+                parent['total'][action] += parent_cost - state.loss
+        most = root['visits'] == root['visits'].max()
+        returns = root['total']/root['visits'].clamp_min(1)
+        selected = returns.masked_fill(~most, -torch.inf).argmax().item()
+        move = root['lengths'][selected]*root['dirs'][selected]
+        logits, values = self.heads(self.encoder(root['features'])).T
+        # One policy label per real decision, one value label per distinct
+        # measured leaf. Revisiting a cached leaf adds no training example.
+        indices, labels = zip(*endpoint_examples)
+        targets = values.new_tensor(labels)
+        predictions = values[list(indices)]
+        self.value_examples += len(labels)
+        self.absolute_error += (predictions.detach()-targets).abs().sum().item()
+        self.persistence_error += targets.abs().sum().item()
+        objective = -logits.log_softmax(0)[selected] + F.smooth_l1_loss(predictions,targets)
+        self.opt.zero_grad()
+        objective.backward()
+        self.opt.step()
+        record = root['actions'][selected].clone()
+        record[-1] = 0
+        self.actions = .5*(self.actions+record)
+        self.previous = grad,move
+        return move
+
+
+def run(args, data, mode):
+    torch.manual_seed(args.seed)
+    model = classifier()
+    params = dict(model.named_parameters())
+    sizes = [p.numel() for p in params.values()]
+    search = Search(args.seed+2,args.simulations,args.depth)
+    if mode == 'path':
+        baseline = PowerLawSolver('path', False, history_length=32)
+        baseline.alpha.fill_(.25)
+        baseline.factor = 4.
+    split = torch.randperm(len(data[1]),generator=torch.Generator().manual_seed(481))
+    valid, train = split[:args.valid], split[5000:]
+    rng = torch.Generator().manual_seed(args.seed+1)
+    pilot_size = args.batch if mode=='hybrid' else args.pilot
+    if mode=='hybrid' and (args.pilot > pilot_size or args.batch+pilot_size > len(train)):
+        raise ValueError('hybrid requires an endpoint subset and two disjoint full batches')
+    calls = backwards = 0
+    start = time.monotonic()
+    for step in range(args.steps):
+        ids = train[torch.randperm(len(train),generator=rng)[:args.batch+pilot_size]]
+        main, pilot = ids[:args.batch], ids[args.batch:]
+        model.train()
+        model.zero_grad()
+        loss = F.cross_entropy(model(images(data[0][main])),data[1][main])
+        loss.backward()
+        grad = torch.cat([p.grad.flatten() for p in params.values()])
+        if mode != 'path':
+            x,y = images(data[0][pilot]), data[1][pilot]
+
+        def measure(offset, with_gradient):
+            nonlocal calls, backwards
+            calls += 1
+            backwards += int(with_gradient)
+            with torch.set_grad_enabled(with_gradient):
+                offset = offset.detach().requires_grad_(with_gradient)
+                weights = {k:p.detach()+v.view_as(p) for (k,p),v in zip(params.items(),offset.split(sizes))}
+                buffers = {k:v.clone() for k,v in model.named_buffers()}
+                size = args.pilot if mode=='hybrid' and not with_gradient else len(y)
+                score = F.cross_entropy(functional_call(model,(weights,buffers),(x[:size],)),y[:size])
+                slope = torch.autograd.grad(score,offset)[0] if with_gradient else None
+            return score.item(), slope
+
+        if mode == 'path':
+            move = baseline.step(grad, loss.item())
+        else:
+            move = search.step(grad,loss.item(),measure,mode)
+        if not torch.isfinite(move).all():
+            raise FloatingPointError(f'nonfinite {mode} move at update {step+1}')
+        with torch.no_grad():
+            for p,d in zip(params.values(),move.split(sizes)):
+                p.add_(d.view_as(p))
+        print(f'{mode} step={step+1} loss={loss.item():.4f} move={move.norm():.4f} pilot_forwards={calls}',flush=True)
+        if args.seconds and time.monotonic()-start >= args.seconds:
+            break
+    training_seconds = time.monotonic()-start
+    vl,va = evaluate(model,data,valid)
+    print(f'{mode} updates={step+1} training_seconds={training_seconds:.2f} val_loss={vl:.5f} val_accuracy={va:.3%} seconds={time.monotonic()-start:.2f} '
+          f'pilot_forwards={calls} pilot_backwards={backwards} value_examples={search.value_examples} '
+          f'value_mae={search.absolute_error/max(1,search.value_examples):.4f} '
+          f'zero_gain_mae={search.persistence_error/max(1,search.value_examples):.4f}',flush=True)
+
+
+if __name__=='__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--data',type=Path,default=Path('data/cifar-10-binary.tar.gz'))
+    p.add_argument('--mode',choices=('endpoint','every','hybrid','both','path'),default='endpoint')
+    for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
+                         ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
+        p.add_argument('--'+name,type=int,default=default)
+    p.add_argument('--seconds', type=int, default=0, help='training wall-time budget (0 uses only --steps)')
+    args = p.parse_args()
+    if args.seconds < 0:
+        p.error('--seconds must be nonnegative')
+    if min(args.steps,args.depth,args.simulations,args.batch,args.pilot,args.valid,args.threads)<1 or args.valid>5000 or args.batch+args.pilot>45000:
+        p.error('invalid training or search dimensions')
+    torch.set_num_threads(args.threads)
+    data,_ = load_data(args.data)
+    for mode in (('endpoint','every') if args.mode=='both' else (args.mode,)):
+        run(args,data,mode)
