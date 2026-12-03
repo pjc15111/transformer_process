@@ -34,7 +34,9 @@ class State:
 
 
 class Search:
-    def __init__(self, seed, simulations, depth):
+    def __init__(self, seed, simulations, depth, gradient_bias_steps=0):
+        self.gradient_bias_steps = gradient_bias_steps
+        self.updates = 0
         self.rng = torch.Generator().manual_seed(seed)
         self.simulations = simulations
         self.depth = depth
@@ -50,6 +52,24 @@ class Search:
         self.actions = torch.zeros(7)
         self.previous = None
         self.pending_actions = []
+
+    def policy_offset(self, actions):
+        offset = torch.zeros(len(actions))
+        if self.updates >= self.gradient_bias_steps:
+            return offset
+        # Each distance gets equal initial mass. Within each distance give
+        # pure downhill 90%, splitting the remainder across other legal rays.
+        weights = torch.stack(actions)
+        for length in weights[:,5].unique():
+            group = weights[:,5] == length
+            downhill = group & (weights[:,0] == 1)
+            others = group & ~downhill
+            if downhill.any() and others.any():
+                offset[downhill] = math.log(.9)
+                offset[others] = math.log(.1/others.sum().item())
+            else:
+                offset[group] = -math.log(group.sum().item())
+        return offset * (1 - self.updates/self.gradient_bias_steps)
 
     def expand(self, s, remaining):
         g = s.gradient
@@ -99,7 +119,8 @@ class Search:
                 actions.append(action)
         f = torch.stack(features)
         logits, values = self.heads(self.encoder(f)).detach().T
-        return dict(features=f, prior=logits.softmax(0), value=values, visits=torch.zeros(len(f)),
+        offset = self.policy_offset(actions)
+        return dict(features=f, offset=offset, prior=(logits+offset).softmax(0), value=values, visits=torch.zeros(len(f)),
                     total=torch.zeros(len(f)), children={}, dirs=directions, lengths=lengths,
                     forecasts=forecasts, actions=actions)
 
@@ -163,7 +184,7 @@ class Search:
         selected = returns.masked_fill(~most, -torch.inf).argmax().item()
         move = root['lengths'][selected]*root['dirs'][selected]
         logits, values = self.heads(self.encoder(root['features'])).T
-        objective = -logits.log_softmax(0)[selected]
+        objective = -(logits+root['offset']).log_softmax(0)[selected]
         if mode == 'forecast':
             # Only executed actions get measured targets. At depth D, the
             # current real minibatch loss completes the label from D moves ago.
@@ -186,6 +207,7 @@ class Search:
         self.opt.zero_grad()
         objective.backward()
         self.opt.step()
+        self.updates += 1
         record = root['actions'][selected].clone()
         record[-1] = 0
         self.actions = .5*(self.actions+record)
@@ -195,10 +217,11 @@ class Search:
 
 def run(args, data, mode):
     torch.manual_seed(args.seed)
+    print(f'{mode} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
-    search = Search(args.seed+2,args.simulations,args.depth)
+    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps)
     if mode == 'path':
         baseline = PowerLawSolver('path', False, history_length=32)
         baseline.alpha.fill_(.25)
@@ -288,9 +311,12 @@ if __name__=='__main__':
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
+    p.add_argument('--gradient-bias-steps', type=int, default=0, help='fade initial downhill policy bias over this many updates')
     p.add_argument('--epochs', type=int, help='train on complete shuffled passes instead of a step budget')
     p.add_argument('--seconds', type=int, default=0, help='training wall-time budget (0 uses only --steps)')
     args = p.parse_args()
+    if args.gradient_bias_steps < 0:
+        p.error('--gradient-bias-steps must be nonnegative')
     if args.epochs is not None and (args.epochs < 1 or args.seconds):
         p.error('--epochs requires a positive epoch count and no time cutoff')
     if args.seconds < 0:

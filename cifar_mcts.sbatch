@@ -1,6 +1,6 @@
 #!/bin/bash -l
 #SBATCH --job-name=cifar-mcts
-#SBATCH --array=0-2
+#SBATCH --array=0-4
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -13,7 +13,8 @@ cd "$SLURM_SUBMIT_DIR"
 module load "${PYTHON_MODULE:-python/3.12}"
 export CUDA_VISIBLE_DEVICES=""
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
-modes=(endpoint path forecast)
+modes=(endpoint path forecast endpoint forecast)
+bias_steps=(0 0 0 100 100)
 exec srun --cpu-bind=cores "${PYTHON_BIN:-.venv-hpc/bin/python}" -u cifar_mcts.py \
     --mode "${modes[$SLURM_ARRAY_TASK_ID]}" --threads "$SLURM_CPUS_PER_TASK" \
-    --epochs 24 "$@"
+    --gradient-bias-steps "${bias_steps[$SLURM_ARRAY_TASK_ID]}" --epochs 24 "$@"
