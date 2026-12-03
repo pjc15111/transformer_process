@@ -184,3 +184,15 @@ Scores for all finalists on a probe use the same separate training batch.
 Reported probe regret is relative to the evaluated shortlist on that batch;
 validation loss, accuracy, forward counts, and elapsed time are the external
 comparison. Each completed case writes `results/cifar-adams-beam/CASE/epochs.csv`.
+
+### Flat CIFAR order-mixture comparison
+
+Submit `sbatch cifar_mixture.sbatch` for 12 CPU-only jobs (four seeds, three
+evaluators: online simplex weights, fixed equal weights, and order one).
+All evaluators score four prescribed candidate paths: straight or one turn,
+at half or full budget. The proposal uses order one. Orders 0.25, 0.5, 0.75
+and 1 forecast losses for the same paths. Every 20 updates all four endpoints
+are evaluated on the same separate training batch. The chosen move and probe
+regret use pre-update weights. Only the learned arm fits the paired loss
+differences relative to the full straight move. Validation, regret, and
+end-of-epoch weights are in `results/cifar-order-mixture/CASE/epochs.csv`.

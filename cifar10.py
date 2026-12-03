@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from order_mixture import OrderMixture
 from adams_search import AdamsSearch, leaf_losses
 from adams_rollout import AdamsRollout
 from distance_rollout import DistanceRollout
@@ -74,7 +75,7 @@ def evaluate(model, data, ids):
     return loss / len(ids), correct / len(ids)
 
 
-def train_case(train, test, method, rate, seed, epochs, batch_size, output, test_final=True, schedule="constant", substeps=4, model=None, bank=None, progress=None, fractional_order=1., learn_order=False, tolerance=.1, search_width=4, search_depth=3, probe_every=20):
+def train_case(train, test, method, rate, seed, epochs, batch_size, output, test_final=True, schedule="constant", substeps=4, model=None, bank=None, progress=None, fractional_order=1., learn_order=False, tolerance=.1, search_width=4, search_depth=3, probe_every=20, mixture_mode="learned"):
     if model is None:
         torch.manual_seed(seed)
         model = classifier()
@@ -85,8 +86,9 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
     valid, training = split[:5000], split[5000:]
     if method == 'adam':
         opt = torch.optim.Adam(params, lr=rate)
-    elif method == 'beam':
-        opt = AdamsSearch(search_width,search_depth,fractional_order)
+    elif method in ('beam','order-mixture'):
+        opt = (OrderMixture(mixture_mode) if method=='order-mixture' else
+               AdamsSearch(search_width,search_depth,fractional_order))
         opt.factor = rate
         if probe_every < 0:
             raise ValueError('probe_every must be nonnegative')
@@ -113,6 +115,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
         fields.extend(['initial_q','learn_order','tolerance',*opt.metrics()])
     if method == 'beam':
         fields.extend(['order','width','depth','probe_every',*opt.metrics()])
+    if method == 'order-mixture':
+        fields.extend(['mixture_mode','probe_every',*opt.metrics()])
     with output.open('x', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -142,7 +146,7 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
                     opt.step()
                 else:
                     grad = torch.cat([p.grad.reshape(-1) for p in params])
-                    if method == 'beam':
+                    if method in ('beam','order-mixture'):
                         updates += 1
                         score = None
                         if probe_every and updates % probe_every == 0:
@@ -154,7 +158,10 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
                             px, py = images(train[0][probe]), train[1][probe]
                             def score(moves):
                                 return leaf_losses(model,moves,px,py)
-                        move = opt.search(grad,loss.item(),score)
+                        if method == 'order-mixture':
+                            move = opt.propose(grad,score)
+                        else:
+                            move = opt.search(grad,loss.item(),score)
                     else:
                         move = opt.step(grad, loss.item())
                     with torch.no_grad():
@@ -181,6 +188,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
             if method == 'beam':
                 row.update(order=fractional_order,width=search_width,depth=search_depth,
                            probe_every=probe_every,**opt.metrics())
+            if method == 'order-mixture':
+                row.update(mixture_mode=mixture_mode,probe_every=probe_every,**opt.metrics())
             writer.writerow(row)
             stream.flush()
             print(method, rate, seed, epoch, f'val_loss={vl:.4f} acc={va:.2%}', flush=True)
