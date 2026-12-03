@@ -76,7 +76,7 @@ def evaluate(model, data, ids):
     return loss / len(ids), correct / len(ids)
 
 
-def train_case(train, test, method, rate, seed, epochs, batch_size, output, test_final=True, schedule="constant", substeps=4, model=None, bank=None, progress=None, fractional_order=1., learn_order=False, tolerance=.1, search_width=4, search_depth=3, probe_every=20, mixture_mode="learned"):
+def train_case(train, test, method, rate, seed, epochs, batch_size, output, test_final=True, schedule="constant", substeps=4, model=None, bank=None, progress=None, fractional_order=1., learn_order=False, tolerance=.1, search_width=4, search_depth=3, probe_every=20, mixture_mode="learned", execution="leaf"):
     if model is None:
         torch.manual_seed(seed)
         model = classifier()
@@ -88,7 +88,7 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
     if method == 'adam':
         opt = torch.optim.Adam(params, lr=rate)
     elif method in ('beam','order-mixture','dual-adams'):
-        opt = (DualAdams(mixture_mode,seed) if method=='dual-adams' else
+        opt = (DualAdams(mixture_mode,seed,execution) if method=='dual-adams' else
                OrderMixture(mixture_mode) if method=='order-mixture' else
                AdamsSearch(search_width,search_depth,fractional_order))
         opt.factor = rate
@@ -119,6 +119,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
         fields.extend(['order','width','depth','probe_every',*opt.metrics()])
     if method in ('order-mixture','dual-adams'):
         fields.extend(['mixture_mode','probe_every',*opt.metrics()])
+    if method == "dual-adams":
+        fields.append("execution")
     with output.open('x', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -192,6 +194,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
                            probe_every=probe_every,**opt.metrics())
             if method in ('order-mixture','dual-adams'):
                 row.update(mixture_mode=mixture_mode,probe_every=probe_every,**opt.metrics())
+            if method == "dual-adams":
+                row["execution"] = execution
             writer.writerow(row)
             stream.flush()
             print(method, rate, seed, epoch, f'val_loss={vl:.4f} acc={va:.2%}', flush=True)

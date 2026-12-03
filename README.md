@@ -219,3 +219,23 @@ The four arms freeze both sets of weights, train directions only, train
 value only, or train both, on four common seeds. Epoch CSVs under
 `results/cifar-dual-adams/` contain the mixtures, probe regret over the
 sampled set, root-action loss spread, and training/validation metrics.
+
+### Replan after the first edge
+
+Run `bash submit_first_step.sh` from the cluster checkout for the matched
+first-edge multiplier sweep. It submits first-edge execution with and without
+subtree reuse at initial multipliers 1.5, 2.25, 3, 4, 6, and 9. Each Slurm array
+runs four seeds and four learning modes. Use `sbatch cifar_dual.sbatch --rate 3
+--execution reuse` for just one array. Existing leaf runs use the default
+`--execution leaf`.
+
+The chosen depth-three leaf determines which first edge to apply. In reuse
+mode the selected child's descendants keep their edge displacements and
+original distances. At the new root the algorithm replays them using the
+newly measured gradient, treats them as eligible moves, and generates fresh
+children too. Branches under other root actions are discarded. A retained
+route can therefore have a different total length from a freshly generated
+route. Probes still use matched suffixes of the three fresh proposals plus
+the selected leaf. Epoch logs report average newly proposed edge length,
+applied displacement norm, replayed edges, and fraction selecting a cached
+first edge. Non-leaf output directories include the execution mode.

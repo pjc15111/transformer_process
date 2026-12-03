@@ -9,11 +9,15 @@ from path_alpha import PowerLawSolver
 
 
 class DualAdams(PowerLawSolver):
-    def __init__(self, mode, seed):
+    def __init__(self, mode, seed, execution="leaf"):
         super().__init__('path', False, history_length=32)
         if mode not in ('fixed','value','direction','both'):
             raise ValueError('unknown learning mode')
         self.alpha.fill_(.25)
+        if execution not in ('leaf','first','reuse'):
+            raise ValueError('unknown tree execution mode')
+        self.execution = execution
+        self.tree = []
         self.mode = mode
         self.rng = torch.Generator().manual_seed(seed+831)
         self.direction_logits = torch.nn.Parameter(torch.zeros(2,4))
@@ -31,6 +35,13 @@ class DualAdams(PowerLawSolver):
                             ('val',self.value_logits.softmax(0).reshape(2,4))]:
             for bank,row in zip(('real','aug'),weights.detach().tolist()):
                 result.update({f'{key}_{bank}_{q:g}':v for q,v in zip(ORDERS,row)})
+        calls = max(1,getattr(self,'calls',0))
+        result.update(mean_replayed_edges=getattr(self,'replayed',0)/calls,
+                      retained_first_fraction=getattr(self,'retained',0)/calls,
+                      mean_fresh_edge_length=getattr(self,'fresh_length',0.)/calls,
+                      mean_applied_length=getattr(self,'applied_length',0.)/calls)
+        self.calls=self.replayed=self.retained=0
+        self.fresh_length=self.applied_length=0.
         self.probes = 0
         self.regret = self.spread = 0.
         return result
@@ -77,14 +88,14 @@ class DualAdams(PowerLawSolver):
         else:
             real_rates = grad.new_empty((0,grad.numel()))
 
-        def response(dirs, sim_dirs=None, sim_rates=None):
+        def response(dirs, sim_dirs=None, sim_rates=None, widths=()):
             # Fit a vector secant response along each candidate direction.
             # Synthetic observations are private to a branch; the real bank
             # never incorporates them. Normalize weights jointly with the ridge.
             age = lengths.cumsum(0)
             count = 0 if sim_dirs is None else sim_dirs.shape[1]
             if count:
-                age = age + count*h
+                age = age + sum(widths)
             w = age.clamp_min(1e-12).pow(-.25)
             numerator = 0.
             denominator = 0.
@@ -94,9 +105,10 @@ class DualAdams(PowerLawSolver):
                 denominator = (d.square()*w).sum(-1,keepdim=True)
             mass = w.sum()
             if count:
-                sw = (torch.arange(count,0,-1,device=grad.device)*h).pow(-.25)
-                sd = (sim_dirs*dirs[:,None]).sum(-1)*h
-                numerator = numerator + ((sd*sw)[:,:,None]*sim_rates).sum(1)*h
+                sizes = grad.new_tensor(widths)
+                sw = sizes.flip([0]).cumsum(0).flip([0]).pow(-.25)
+                sd = (sim_dirs*dirs[:,None]).sum(-1)*sizes
+                numerator = numerator + ((sd*sw*sizes)[:,:,None]*sim_rates).sum(1)
                 denominator = denominator + (sd.square()*sw).sum(-1,keepdim=True)
                 mass = mass + sw.sum()
             ridge = .0001*mass.clamp_min(1e-12)
@@ -108,72 +120,107 @@ class DualAdams(PowerLawSolver):
         if budget<1e-12:
             self.last = None
             return torch.zeros_like(grad)
-        h = budget/3
-        x = torch.zeros_like(grad)[None]
-        simulated_dirs = grad.new_empty((1,0,grad.numel()))
-        simulated_rates = simulated_dirs
-        gradients = grad.expand(1,2,4,-1)
-        values = grad.new_zeros(1,2,4)
+        fresh_h = budget/3
+        self.calls += 1
+        self.fresh_length += fresh_h
         mix = self.direction_logits.detach().softmax(1)
-        for level in range(3):
-            # The real-only expert extrapolates from the measured root over
-            # total distance. The augmented expert reanchors at the branch node.
-            root_nodes = torch.cat((real_nodes,real_nodes.new_zeros(1)))
-            branch_nodes = torch.cat((real_nodes,torch.arange(level+1,dtype=torch.float64)*h))
+        leaf_x, leaf_features, first_edges = [], [], []
+        fresh_leaves = {}
+        root_targets = []
+        old_roots = {id(edge) for edge in self.tree}
+
+        # A group shares its distance grid, but not its predicted states. Each
+        # tree edge stores its exact displacement and a list of child edges.
+        def expand(x, gradients, values, sim_dirs, sim_rates, widths, children,
+                   roots, paths):
+            level=len(widths)
+            elapsed=sum(widths)
+            node_times=real_nodes.new_tensor([0.,*widths]).cumsum(0)
+            root_nodes=torch.cat((real_nodes,node_times[:1]))
+            branch_nodes=torch.cat((real_nodes,node_times))
+
             def prepare(delta):
-                tables = []
-                for nodes,end in ((root_nodes,level*h+delta),(branch_nodes,level*h+delta)):
-                    w = torch.stack([coefficients(nodes,end,q,False)[:-1] for q in ORDERS]).to(grad)
-                    tables.append((w[:,:real_count] @ real_rates,w[:,real_count:-1],w[:,-1]))
+                tables=[]
+                for nodes in (root_nodes,branch_nodes):
+                    w=torch.stack([coefficients(nodes,elapsed+delta,q,False)
+                                   for q in ORDERS]).to(grad)
+                    tables.append((w[:,:real_count]@real_rates,w[:,real_count:-2],w[:,-2]))
                 return tables
 
-            def predict(dirs, parent, tables):
-                ds,rs = simulated_dirs[parent],simulated_rates[parent]
-                output = []
+            def predict(dirs,parent,tables):
+                ds,rs=sim_dirs[parent],sim_rates[parent]
+                output=[]
                 for bank,(past,synthetic,current) in enumerate(tables):
-                    direction = dirs[:,bank] if dirs.ndim==3 else dirs
-                    local = response(direction) if bank==0 else response(direction,ds,rs)
-                    base = grad if bank==0 else gradients[parent,1]
-                    forecast = base + past + current[:,None]*local[:,None,:]
+                    direction=dirs[:,bank] if dirs.ndim==3 else dirs
+                    local=response(direction) if bank==0 else response(direction,ds,rs,widths)
+                    base=grad if bank==0 else gradients[parent,1]
+                    forecast=base+past+current[:,None]*local[:,None,:]
                     if bank==1 and level:
-                        forecast = forecast + synthetic @ rs
+                        forecast=forecast+synthetic@rs
                     output.append(forecast)
                 return torch.stack(output,dim=1)
 
-            parent = torch.arange(len(x))
-            # Propose a finite-segment direction, even at the root: orders can
-            # disagree there although all have the same measured starting grad.
-            local_down = -unit((gradients*mix[None,:,:,None]).sum(2))
-            half = predict(local_down,parent,prepare(h/2))
-            full_tables = prepare(h)
-            full = predict(local_down,parent,full_tables)
-            # For the augmented proposal, actually visit the virtual midpoint.
-            # At the root this distinguishes it from a real-history-only forecast.
-            mid_direction = -unit((half[:,1]*mix[1,:,None]).sum(1))
-            mid_rate = ((half[:,1]-gradients[:,1])*mix[1,:,None]).sum(1)/(h/2)
-            trial_nodes = torch.cat((branch_nodes,branch_nodes.new_tensor([(level+.5)*h])))
-            trial_w = torch.stack([coefficients(trial_nodes,(level+1)*h,q,False)[:-1]
-                                   for q in ORDERS]).to(grad)
-            trial_field = response(mid_direction,simulated_dirs,simulated_rates)
-            augmented = (half[:,1] + trial_w[:,:real_count]@real_rates
-                         + trial_w[:,-2,None]*mid_rate[:,None]
-                         + trial_w[:,-1,None]*trial_field[:,None])
+            parents=torch.arange(len(x))
+            local_down=-unit((gradients*mix[None,:,:,None]).sum(2))
+            half=predict(local_down,parents,prepare(fresh_h/2))
+            tables=prepare(fresh_h)
+            full=predict(local_down,parents,tables)
+            mid_direction=-unit((half[:,1]*mix[1,:,None]).sum(1))
+            mid_rate=((half[:,1]-gradients[:,1])*mix[1,:,None]).sum(1)/(fresh_h/2)
+            trial_nodes=torch.cat((branch_nodes,node_times.new_tensor([elapsed+fresh_h/2])))
+            tw=torch.stack([coefficients(trial_nodes,elapsed+fresh_h,q,False)[:-1]
+                            for q in ORDERS]).to(grad)
+            trial_field=response(mid_direction,sim_dirs,sim_rates,widths)
+            augmented=(half[:,1]+tw[:,:real_count]@real_rates+
+                       tw[:,-2,None]*mid_rate[:,None]+tw[:,-1,None]*trial_field[:,None])
             if level:
-                augmented += trial_w[:,real_count:-2]@simulated_rates
-            experts = -unit(torch.stack((full[:,0],augmented),dim=1))
-            proposals = unit((experts*mix[None,:,:,None]).sum(2))
-            directions = torch.cat((downhill.expand(len(x),1,-1),proposals),dim=1).flatten(0,1)
+                augmented+=tw[:,real_count:-2]@sim_rates
+            experts=-unit(torch.stack((full[:,0],augmented),dim=1))
+            proposals=unit((experts*mix[None,:,:,None]).sum(2))
+            dirs=torch.cat((downhill.expand(len(x),1,-1),proposals),dim=1)
             if level==0:
-                root_experts,root_directions = experts[0],directions
-            parent = parent.repeat_interleave(3)
-            future = predict(directions,parent,full_tables)
-            values = values[parent]+(.5*h*(gradients[parent]+future)*directions[:,None,None]).sum(-1)
-            rise = ((future[:,1]-gradients[parent,1])*mix[1,:,None]).sum(1)/h
-            simulated_dirs = torch.cat((simulated_dirs[parent],directions[:,None]),dim=1)
-            simulated_rates = torch.cat((simulated_rates[parent],rise[:,None]),dim=1)
-            x = x[parent]+h*directions
-            gradients = future
-        features = values.reshape(27,8)
+                root_targets.extend((experts[0],dirs[0]))
+
+            groups={}
+            for i,edges in enumerate(children):
+                # Snapshot before appending new proposals. Retained edges keep
+                # their original arc increments even when this batch's h changes.
+                for edge in list(edges):
+                    groups.setdefault(edge[1],[]).append((i,edge,None))
+                    self.replayed+=1
+                for action in range(3):
+                    edge=(fresh_h*dirs[i,action],fresh_h,[])
+                    edges.append(edge)
+                    path=None if paths[i] is None else paths[i]+(action,)
+                    groups.setdefault(fresh_h,[]).append((i,edge,path))
+            for length,records in groups.items():
+                parent=torch.tensor([i for i,_,_ in records])
+                deltas=torch.stack([edge[0] for _,edge,_ in records])
+                direction=deltas/length
+                future=predict(direction,parent,tables if length==fresh_h else prepare(length))
+                val=values[parent]+(.5*(gradients[parent]+future)*deltas[:,None,None]).sum(-1)
+                end=x[parent]+deltas
+                root=[edge if level==0 else roots[i] for i,edge,_ in records]
+                if level==2:
+                    offset=len(first_edges)
+                    for j,(_,_,path) in enumerate(records):
+                        if path is not None:
+                            fresh_leaves[path]=offset+j
+                    first_edges.extend(root)
+                    leaf_x.append(end)
+                    leaf_features.append(val.reshape(-1,8))
+                else:
+                    rise=((future[:,1]-gradients[parent,1])*mix[1,:,None]).sum(1)/length
+                    expand(end,future,val,torch.cat((sim_dirs[parent],direction[:,None]),1),
+                           torch.cat((sim_rates[parent],rise[:,None]),1),widths+(length,),
+                           [edge[2] for _,edge,_ in records],root,[path for _,_,path in records])
+
+        empty=grad.new_empty((1,0,grad.numel()))
+        expand(torch.zeros_like(grad)[None],grad.expand(1,2,4,-1),grad.new_zeros(1,2,4),
+               empty,empty,(),[self.tree],[],[()])
+        root_experts,root_directions=root_targets
+        features=torch.cat(leaf_features)
+        x=torch.cat(leaf_x)
         predictions = features @ self.value_logits.detach().softmax(0)
         if not torch.isfinite(predictions).all():
             raise FloatingPointError('nonfinite dual-Adams forecasts')
@@ -182,7 +229,7 @@ class DualAdams(PowerLawSolver):
             # Uniformly sample two distinct depth-two suffixes without replacement.
             # Each suffix is tested after EVERY root action, independent of policy.
             suffix = torch.randperm(9,generator=self.rng)[:2]
-            matched = (torch.arange(3)[:,None]*9+suffix).flatten().tolist()
+            matched = [fresh_leaves[(a,j//3,j%3)] for a in range(3) for j in suffix.tolist()]
             ids = list(dict.fromkeys([*matched,best]))
             labels = score(x[ids])
             if not torch.isfinite(labels).all():
@@ -193,6 +240,10 @@ class DualAdams(PowerLawSolver):
                 self.fit_probe(root_experts,root_directions,labels[:6].reshape(3,2),
                                features[ids],labels)
         # Keep decisions prequential: real labels affect future steps only.
-        move = x[best].clone()
+        edge=first_edges[best]
+        self.retained+=int(id(edge) in old_roots)
+        move=x[best].clone() if self.execution=='leaf' else edge[0].clone()
+        self.tree=edge[2] if self.execution=='reuse' else []
+        self.applied_length+=move.norm().item()
         self.last = grad,move
         return move
