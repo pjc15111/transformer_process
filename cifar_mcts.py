@@ -21,7 +21,7 @@ ORDERS = (.25, .5, .75, 1.)
 PURE = torch.eye(5)
 MIX = torch.stack([*PURE, *((PURE[i]+PURE[i+1])/2 for i in range(1,4)),
                    *((PURE[0]+PURE[i])/2 for i in range(1,5))])
-FACTORS = (1, 4, 16)
+FACTORS = (1/16, 1/4, 1, 4, 16)
 
 
 @dataclass
@@ -34,7 +34,7 @@ class State:
 
 
 class Search:
-    def __init__(self, seed, simulations, depth, gradient_bias_steps=0):
+    def __init__(self, seed, simulations, depth, gradient_bias_steps=100):
         self.gradient_bias_steps = gradient_bias_steps
         self.updates = 0
         self.rng = torch.Generator().manual_seed(seed)
@@ -57,18 +57,12 @@ class Search:
         offset = torch.zeros(len(actions))
         if self.updates >= self.gradient_bias_steps:
             return offset
-        # Each distance gets equal initial mass. Within each distance give
-        # pure downhill 90%, splitting the remainder across other legal rays.
         weights = torch.stack(actions)
-        for length in weights[:,5].unique():
-            group = weights[:,5] == length
-            downhill = group & (weights[:,0] == 1)
-            others = group & ~downhill
-            if downhill.any() and others.any():
-                offset[downhill] = math.log(.9)
-                offset[others] = math.log(.1/others.sum().item())
-            else:
-                offset[group] = -math.log(group.sum().item())
+        short_downhill = (weights[:,0] == 1) & (weights[:,5] == math.log(min(FACTORS)))
+        others = ~short_downhill
+        if short_downhill.any() and others.any():
+            offset[short_downhill] = math.log(.9)
+            offset[others] = math.log(.1/others.sum().item())
         return offset * (1 - self.updates/self.gradient_bias_steps)
 
     def expand(self, s, remaining):
@@ -217,7 +211,7 @@ class Search:
 
 def run(args, data, mode):
     torch.manual_seed(args.seed)
-    print(f'{mode} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
+    print(f'{mode} seed={args.seed} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
@@ -311,7 +305,7 @@ if __name__=='__main__':
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
-    p.add_argument('--gradient-bias-steps', type=int, default=0, help='fade initial downhill policy bias over this many updates')
+    p.add_argument('--gradient-bias-steps', type=int, default=100, help='fade initial downhill policy bias over this many updates')
     p.add_argument('--epochs', type=int, help='train on complete shuffled passes instead of a step budget')
     p.add_argument('--seconds', type=int, default=0, help='training wall-time budget (0 uses only --steps)')
     args = p.parse_args()

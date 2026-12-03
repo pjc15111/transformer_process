@@ -14,7 +14,7 @@ module load "${PYTHON_MODULE:-python/3.12}"
 export CUDA_VISIBLE_DEVICES=""
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 modes=(endpoint path forecast endpoint forecast)
-bias_steps=(0 0 0 100 100)
+seeds=(23711 23711 23711 49003 49003)
 exec srun --cpu-bind=cores "${PYTHON_BIN:-.venv-hpc/bin/python}" -u cifar_mcts.py \
     --mode "${modes[$SLURM_ARRAY_TASK_ID]}" --threads "$SLURM_CPUS_PER_TASK" \
-    --gradient-bias-steps "${bias_steps[$SLURM_ARRAY_TASK_ID]}" --epochs 24 "$@"
+    --seed "${seeds[$SLURM_ARRAY_TASK_ID]}" --gradient-bias-steps 100 --epochs 24 "$@"
