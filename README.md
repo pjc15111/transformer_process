@@ -196,3 +196,26 @@ are evaluated on the same separate training batch. The chosen move and probe
 regret use pre-update weights. Only the learned arm fits the paired loss
 differences relative to the full straight move. Validation, regret, and
 end-of-epoch weights are in `results/cifar-order-mixture/CASE/epochs.csv`.
+
+### Counterfactual training for Adams directions
+
+Submit `sbatch cifar_dual.sbatch` for a three-action, three-level exhaustive
+search. Each level batches its siblings. The legal actions are the last
+measured downhill direction, an Adams direction from the measured trajectory,
+and an Adams direction that also uses branch-local predicted history and a
+virtual midpoint. Each proposer mixes directions from orders 0.25, 0.5,
+0.75, and 1. The value is a separate convex linear combination of eight
+loss-change forecasts (two history banks times four orders).
+
+Every 20 updates, sample two of the nine possible two-action continuations
+uniformly without replacement. Evaluate both continuations after each first
+action, plus the predicted best leaf if distinct. Use one training probe
+batch for all six or seven endpoints. Each first direction receives weight
+equal to its mean loss advantage over the worst first action in those
+matched comparisons. Train both proposers to align with the advantage-weighted
+target via normalized dot products. Train value weights on centered endpoint
+losses. The search applies the leaf chosen before seeing the probe labels.
+The four arms freeze both sets of weights, train directions only, train
+value only, or train both, on four common seeds. Epoch CSVs under
+`results/cifar-dual-adams/` contain the mixtures, probe regret over the
+sampled set, root-action loss spread, and training/validation metrics.
