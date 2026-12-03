@@ -239,3 +239,12 @@ route. Probes still use matched suffixes of the three fresh proposals plus
 the selected leaf. Epoch logs report average newly proposed edge length,
 applied displacement norm, replayed edges, and fraction selecting a cached
 first edge. Non-leaf output directories include the execution mode.
+
+### Scalar path with one turn
+
+Submit `sbatch cifar_path_turn.sbatch`. The matched 24-epoch comparison
+uses straight path and path-turn, four seeds, batch 128, multipliers 3 and 4,
+and the same decay schedule. The array requests 32 CPUs per run and limits
+concurrency to four. Each turned step uses the scalar budget and estimates
+the downhill direction at half that distance from the transverse component of
+one vector secant fit. Metrics are in `results/cifar-path-turn/CASE/epochs.csv`.

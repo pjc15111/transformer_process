@@ -16,6 +16,7 @@ from order_mixture import OrderMixture
 from adams_search import AdamsSearch, leaf_losses
 from adams_rollout import AdamsRollout
 from distance_rollout import DistanceRollout
+from path_turn import ScalarPathTurn
 from path_alpha import PowerLawSolver
 from vector_rollout import VectorMidpointSolver
 
@@ -101,6 +102,9 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
     elif method == 'distance':
         opt = DistanceRollout(bank, substeps)
         opt.factor = rate
+    elif method == 'path-turn':
+        opt = ScalarPathTurn()
+        opt.factor = rate
     elif method == 'path-rk2':
         opt = VectorMidpointSolver(substeps)
         opt.factor = rate
@@ -121,6 +125,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
         fields.extend(['mixture_mode','probe_every',*opt.metrics()])
     if method == "dual-adams":
         fields.append("execution")
+    if method == 'path-turn':
+        fields.extend(opt.metrics())
     with output.open('x', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -196,6 +202,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
                 row.update(mixture_mode=mixture_mode,probe_every=probe_every,**opt.metrics())
             if method == "dual-adams":
                 row["execution"] = execution
+            if method == 'path-turn':
+                row.update(opt.metrics())
             writer.writerow(row)
             stream.flush()
             print(method, rate, seed, epoch, f'val_loss={vl:.4f} acc={va:.2%}', flush=True)
@@ -205,7 +213,7 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, required=True)
-    parser.add_argument('--method', choices=('adam','path','path-rk2'), required=True)
+    parser.add_argument('--method', choices=('adam','path','path-rk2','path-turn'), required=True)
     parser.add_argument('--rate', type=float, help='Adam learning rate or path multiplier')
     parser.add_argument('--substeps', type=int, default=4, help='midpoint substeps for path-rk2')
     parser.add_argument('--schedule', choices=('constant','decay'), default='constant')
