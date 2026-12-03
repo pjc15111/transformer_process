@@ -90,6 +90,8 @@ def run(kind, depth, target, registers, args, deadline):
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
     rng = random.Random(1)
     steps = 0
+    label = f'model={kind} depth_or_workers={depth} registers={registers}'
+    print(f'start {label} budget_seconds={deadline - start:.1f}', file=sys.stderr, flush=True)
     # Time one held-out batch first so final evaluation fits in the slot.
     def evaluate(n):
         rng_eval = random.Random(9001)
@@ -117,8 +119,13 @@ def run(kind, depth, target, registers, args, deadline):
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
-        loss.item()  # synchronize before timing
         steps += 1
+        with torch.no_grad():
+            asks = x == IDS['=']
+            correct = ((logits.argmax(-1) == y) & asks).sum().item()
+            total = asks.sum().item()
+        print(f'{label} step={steps} loss={loss.item():.4f} train_ASK={correct}/{total} '
+              f'elapsed_seconds={time.monotonic() - start:.1f}', file=sys.stderr, flush=True)
         longest = max(longest, time.monotonic() - t)
         if args.steps and steps >= args.steps:
             break
@@ -132,7 +139,7 @@ def main():
     parser.add_argument('--device', default='cuda', choices=['cuda', 'cpu'])
     parser.add_argument('--minutes', default=115, type=float)
     parser.add_argument('--steps', type=int, help='optional cap per condition')
-    parser.add_argument('--registers', nargs='+', type=int, default=list(range(1, 17)))
+    parser.add_argument('--registers', nargs='+', type=int, default=[1, 4, 16])
     parser.add_argument('--eval-batches', default=4, type=int)
     args = parser.parse_args()
     if (min(args.registers) < 1 or max(args.registers) > 16 or args.minutes <= 0
