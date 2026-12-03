@@ -2,6 +2,9 @@
 import argparse
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from threading import Lock
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +37,10 @@ class State:
 
 
 class Search:
-    def __init__(self, seed, simulations, depth, gradient_bias_steps=100):
+    def __init__(self, seed, simulations, depth, gradient_bias_steps=100, planner="fixed", pool=None, workers=1):
+        self.planner = planner
+        self.pool = pool
+        self.workers = workers
         self.gradient_bias_steps = gradient_bias_steps
         self.updates = 0
         self.rng = torch.Generator().manual_seed(seed)
@@ -84,39 +90,57 @@ class Search:
             rates = changes / sizes[:,None]
         curvature = down.dot(field).clamp_min(5.)
         h = max((norm/curvature).item(), 1e-10)
-        features, directions, lengths, forecasts, actions = [], [], [], [], []
+        features, banks, candidate_ids, actions = [], [], [], []
+        # Only the five shared experts are parameter-sized. Evaluate mixture
+        # norms, cosine similarities and slope projections in expert space.
         for factor in FACTORS:
             length = h*factor
             table = torch.stack([coefficients(nodes,length,q,False)[:-1] for q in ORDERS]).float()
-            predicted = g + table[:,:-1] @ rates + table[:,-1:] * field
+            past = table[:,:-1] @ rates
+            current = table[:,-1:]
+            predicted = g + past + current * field
             experts = torch.cat((down[None], -unit(predicted)))
-            dirs = unit(MIX @ experts)
-            # Collapse identical rays within each distance, including cold starts.
+            # Double precision distinguishes near-coincident unit rays under
+            # the old 1e-5 Euclidean duplicate threshold.
+            basis, coords = torch.linalg.qr(experts.T.double(), mode='reduced')
+            rays = MIX.double() @ coords.T
+            norms = rays.norm(dim=1)
+            normalized = rays / norms[:,None].clamp_min(1e-12)
+            cosines = normalized @ normalized.T
+            projections = normalized @ (basis.T @ predicted.mean(0).double())
             keep = []
-            for i, direction in enumerate(dirs):
-                if direction.norm() < .5 or any((direction-dirs[j]).norm() < 1e-5 for j in keep):
-                    continue
-                keep.append(i)
-                action = torch.cat((MIX[i], g.new_tensor([math.log(factor), 1.])))
-                features.append(torch.cat((s.actions, action[:6], g.new_tensor([
-                    s.loss, math.log1p(norm.item()), math.log(h), direction.dot(down).item(),
-                    remaining/self.depth, (predicted.mean(0) @ direction * length).asinh().item()]))))
-                directions.append(direction)
-                lengths.append(length)
-                # Gradient forecast along the chosen ray, using a ridge secant fit.
-                if s.records:
-                    p = moves @ direction
-                    response = ((weights*p) @ changes + .001*direction)/((weights*p.square()).sum()+.0001)
-                else:
-                    response = 10*direction
-                forecasts.append(g + (table[:,:-1] @ rates + table[:,-1:]*response).mean(0))
-                actions.append(action)
-        f = torch.stack(features)
+            bank = len(banks)
+            banks.append((experts, past.mean(0), current.mean(), length))
+            duplicate = (cosines > 1-0.5e-10).tolist()
+            for i,norm_i in enumerate(norms.tolist()):
+                if norm_i >= .5e-12 and not any(duplicate[i][j] for j in keep):
+                    keep.append(i)
+            rows = len(keep)
+            common = g.new_tensor([s.loss, math.log1p(norm.item()), math.log(h)])
+            desc = torch.cat((MIX[keep],g.new_full((rows,1),math.log(factor))),dim=1)
+            summary = torch.stack(((normalized[keep] @ coords[:,0]).float(),
+                                   g.new_full((rows,),remaining/self.depth),
+                                   (projections[keep]*length).asinh().float()),dim=1)
+            features.append(torch.cat((s.actions.expand(rows,-1),desc,common.expand(rows,-1),summary),dim=1))
+            actions.extend(torch.cat((desc,g.new_ones(rows,1)),dim=1).unbind())
+            candidate_ids.extend((bank,i) for i in keep)
+
+        def transition(a):
+            bank,i = candidate_ids[a]
+            experts,past,current,length = banks[bank]
+            direction = unit(MIX[i] @ experts)
+            response = 10*direction
+            if s.records:
+                proj = moves @ direction
+                response = ((weights*proj) @ changes + .001*direction)/((weights*proj.square()).sum()+.0001)
+            return length*direction, g + past + current*response, length
+
+        f = torch.cat(features)
         logits, values = self.heads(self.encoder(f)).detach().T
         offset = self.policy_offset(actions)
-        return dict(features=f, offset=offset, prior=(logits+offset).softmax(0), value=values, visits=torch.zeros(len(f)),
-                    total=torch.zeros(len(f)), children={}, dirs=directions, lengths=lengths,
-                    forecasts=forecasts, actions=actions)
+        return dict(features=f, offset=offset, prior=(logits+offset).softmax(0), value=values,
+                    visits=torch.zeros(len(f)), total=torch.zeros(len(f)), children={},
+                    transition=transition, actions=actions)
 
     def step(self, grad, loss, measure, mode, execution="first"):
         self.step_metrics = "chosen_experts=none value_labels=0"
@@ -133,51 +157,96 @@ class Search:
         # Guarantee several distinct root trials before PUCT allocates revisits.
         trials = min(len(root['prior']), max(1, self.simulations//2))
         opening = torch.multinomial(root['prior'], trials, replacement=False, generator=self.rng)
-        for simulation in range(self.simulations):
+        frontier = self.planner == 'frontier'
+        best_cost = math.inf
+        best_path = None
+        max_depth = 0
+
+        def priorities(node):
+            counts = node['visits']
+            q = torch.where(counts>0, node['total']/counts.clamp_min(1), node['value'])
+            return q + node['prior']*(1+counts.sum()).sqrt()/(1+counts)
+
+        def simulate(job):
+            first, seed = job
+            rng = self.rng if self.workers == 1 else torch.Generator().manual_seed(seed)
             state, node = root_state, root
-            path = []
+            path, examples = [], []
             rollout = False
-            for level in range(self.depth):
-                counts = node['visits']
-                if level == 0 and simulation < trials:
-                    a = opening[simulation].item()
+            lowest, best_prefix = math.inf, None
+            while True:
+                if not path:
+                    a = first
                 elif rollout:
-                    a = torch.multinomial(node['prior'], 1, generator=self.rng).item()
+                    a = torch.multinomial(node['prior'], 1, generator=rng).item()
                 else:
-                    q = torch.where(counts>0, node['total']/counts.clamp_min(1), node['value'])
-                    priority = q + node['prior'] * (1+counts.sum()).sqrt()/(1+counts)
-                    a = priority.argmax().item()
-                path.append((node, a, base if level == 0 else state.loss))
+                    a = priorities(node).argmax().item()
+                parent_cost = state.loss if path else base
+                path.append((node,a,parent_cost))
                 cached = node['children'].get(a)
-                if cached is None:
+                fresh = cached is None
+                level = len(path)
+                if fresh:
                     rollout = True
-                    delta = node['lengths'][a]*node['dirs'][a]
-                    offset = state.offset+delta
-                    future = node['forecasts'][a]
-                    terminal = level+1==self.depth
-                    if mode in ('every', 'hybrid') or (terminal and mode == 'endpoint'):
-                        cost, measured = measure(offset, mode!='endpoint' and not terminal)
-                        if terminal:
-                            endpoint_examples.append((path[0][1], base - cost))
+                    delta, future, length = node['transition'](a)
+                    offset = state.offset + delta
+                    stop = frontier or level == self.depth
+                    probe = mode in ('every','hybrid') or (mode=='endpoint' and (stop or execution=='best'))
+                    if probe:
+                        cost, measured = measure(offset, mode in ('every','hybrid') and not stop)
+                        if stop:
+                            examples.append((first, base-cost))
                         if measured is not None:
                             future = measured
                     else:
                         cost = state.loss + (.5*(state.gradient+future)).dot(delta).item()
                     record = node['actions'][a].clone()
-                    record[-1] = float(mode in ('endpoint', 'forecast'))
+                    record[-1] = float(mode in ('endpoint','forecast'))
                     child = State(offset,future,cost,(*state.records[-19:],(delta,future-state.gradient)),
                                   .5*(state.actions+record))
-                    subtree = None if terminal else self.expand(child,self.depth-level-1)
+                    subtree = None
+                    if frontier or not stop:
+                        subtree = self.expand(child,self.depth if frontier else self.depth-level)
                     cached = child,subtree
                     node['children'][a] = cached
                 state,node = cached
-            for parent, action, parent_cost in path:
-                parent['visits'][action] += 1
-                parent['total'][action] += parent_cost - state.loss
+                if state.loss < lowest:
+                    lowest, best_prefix = state.loss, list(path)
+                if node is None or (frontier and fresh):
+                    break
+            # The frontier value head estimates further gain. The actual
+            # endpoint label and the best-node criterion use arrival loss.
+            cost = state.loss
+            if frontier:
+                cost -= (node['prior'] @ node['value']).item()
+            return path,cost,examples,lowest,best_prefix
+
+        completed = 0
+        while completed < self.simulations:
+            # Reserve distinct root branches per wave. Each subtree has one
+            # writer. Merge backups in dispatch order before selecting again.
+            jobs = []
+            scores = priorities(root)
+            while len(jobs) < min(self.workers,len(scores),self.simulations-completed):
+                index = completed+len(jobs)
+                a = opening[index].item() if index < trials else scores.argmax().item()
+                scores[a] = -torch.inf
+                seed = torch.randint(2**31,(),generator=self.rng).item() if self.workers>1 else 0
+                jobs.append((a,seed))
+            results = self.pool.map(simulate,jobs) if self.pool else map(simulate,jobs)
+            for path,cost,examples,lowest,prefix in results:
+                for parent, action, parent_cost in path:
+                    parent['visits'][action] += 1
+                    parent['total'][action] += parent_cost-cost
+                endpoint_examples.extend(examples)
+                max_depth = max(max_depth,len(path))
+                if lowest < best_cost:
+                    best_cost,best_path = lowest,prefix
+            completed += len(jobs)
         # Follow visited children only. A tie in visits goes to higher mean gain.
         node = root
         records = []
-        while node is not None:
+        while node is not None and node['visits'].sum() > 0:
             most = node['visits'] == node['visits'].max()
             returns = node['total']/node['visits'].clamp_min(1)
             edge = returns.masked_fill(~most, -torch.inf).argmax().item()
@@ -187,6 +256,11 @@ class Search:
             end_state, node = node['children'][edge]
             if execution == 'first':
                 break
+        if execution == 'best':
+            selected = best_path[0][1]
+            records = [n['actions'][a] for n,a,_ in best_path]
+            parent,edge,_ = best_path[-1]
+            end_state = parent['children'][edge][0]
         move = end_state.offset
         logits, values = self.heads(self.encoder(root['features'])).T
         objective = -(logits+root['offset']).log_softmax(0)[selected]
@@ -198,7 +272,7 @@ class Search:
         predicted_action = root['prior'].argmax().item()
         prior_only = root['offset'].softmax(0)
         self.step_metrics = (
-            f'executed_route={route} chosen_experts={mixture(action)} multiplier={math.exp(action[5].item()):g} '
+            f'max_depth={max_depth} executed_depth={len(records)} executed_route={route} chosen_experts={mixture(action)} multiplier={math.exp(action[5].item()):g} '
             f'policy_top1={int(predicted_action == selected)} policy_nll={objective.item():.6g} '
             f'prior_top1={int(prior_only.argmax().item() == selected)} '
             f'prior_nll={-prior_only[selected].log().item():.6g}')
@@ -206,7 +280,7 @@ class Search:
             # Only executed actions get measured targets. At depth D, the
             # current real minibatch loss completes the label from D moves ago.
             self.pending_actions.append((root['features'][selected].clone(), loss, root['value'][selected].clone()))
-            delay = 1 if execution == 'leaf' else self.depth
+            delay = 1 if execution != 'first' else self.depth
             if len(self.pending_actions) > delay:
                 features, initial_loss, issued = self.pending_actions.pop(0)
                 predictions = self.heads(self.encoder(features))[1:2]
@@ -241,13 +315,13 @@ class Search:
         return move
 
 
-def run(args, data, mode):
+def run(args, data, mode, pool=None):
     torch.manual_seed(args.seed)
-    print(f'{mode} seed={args.seed} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
+    print(f'{mode} seed={args.seed} planner={args.planner} workers={args.workers} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
-    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps)
+    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps,args.planner,pool,args.workers)
     if mode == 'path':
         baseline = PowerLawSolver('path', False, history_length=32)
         baseline.alpha.fill_(.25)
@@ -285,7 +359,7 @@ def run(args, data, mode):
         if mode not in ('path', 'forecast'):
             x,y = images(data[0][pilot]), data[1][pilot]
 
-        def measure(offset, with_gradient):
+        def measure_unlocked(offset, with_gradient):
             nonlocal calls, backwards
             calls += 1
             backwards += int(with_gradient)
@@ -297,6 +371,12 @@ def run(args, data, mode):
                 score = F.cross_entropy(functional_call(model,(weights,buffers),(x[:size],)),y[:size])
                 slope = torch.autograd.grad(score,offset)[0] if with_gradient else None
             return score.item(), slope
+
+        # functional_call temporarily swaps module state and needs exclusive access.
+        probe_lock = Lock()
+        def measure(offset, with_gradient):
+            with probe_lock:
+                return measure_unlocked(offset, with_gradient)
 
         if mode == 'path':
             move = baseline.step(grad, loss.item())
@@ -337,12 +417,14 @@ if __name__=='__main__':
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
-    p.add_argument('--execution', choices=('first','leaf'), default='first')
+    p.add_argument('--planner',choices=('fixed','frontier'),default='fixed')
+    p.add_argument('--workers',type=int,default=1,help='parallel root branches within the CPU allocation')
+    p.add_argument('--execution', choices=('first','leaf','best'), default='first')
     p.add_argument('--gradient-bias-steps', type=int, default=100, help='fade initial downhill policy bias over this many updates')
     p.add_argument('--epochs', type=int, help='train on complete shuffled passes instead of a step budget')
     p.add_argument('--seconds', type=int, default=0, help='training wall-time budget (0 uses only --steps)')
     args = p.parse_args()
-    if args.mode == 'path' and args.execution == 'leaf':
+    if args.mode == 'path' and args.execution != 'first':
         p.error('leaf execution requires tree search')
     if args.gradient_bias_steps < 0:
         p.error('--gradient-bias-steps must be nonnegative')
@@ -352,7 +434,10 @@ if __name__=='__main__':
         p.error('--seconds must be nonnegative')
     if min(args.steps,args.depth,args.simulations,args.batch,args.pilot,args.valid,args.threads)<1 or args.valid>5000 or args.batch+args.pilot>45000:
         p.error('invalid training or search dimensions')
-    torch.set_num_threads(args.threads)
+    if not 1 <= args.workers <= args.threads:
+        p.error('--workers must be between one and --threads')
+    torch.set_num_threads(max(1,args.threads//args.workers))
     data,_ = load_data(args.data)
-    for mode in (('endpoint','every') if args.mode=='both' else (args.mode,)):
-        run(args,data,mode)
+    with (ThreadPoolExecutor(args.workers) if args.workers > 1 else nullcontext()) as pool:
+        for mode in (('endpoint','every') if args.mode=='both' else (args.mode,)):
+            run(args,data,mode,pool)
