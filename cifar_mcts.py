@@ -15,7 +15,7 @@ from torch.nn import functional as F
 from torch.func import functional_call
 
 from adams_rollout import coefficients
-from adams_search import unit
+from adams_search import leaf_losses, unit
 from path_alpha import PowerLawSolver
 from cifar10 import classifier, evaluate, images, load_data
 
@@ -71,7 +71,7 @@ class Search:
             offset[others] = math.log(.1/others.sum().item())
         return offset * (1 - self.updates/self.gradient_bias_steps)
 
-    def expand(self, s, remaining):
+    def prepare_node(self, s, remaining):
         g = s.gradient
         down = -unit(g)
         norm = g.norm()
@@ -136,13 +136,26 @@ class Search:
             return length*direction, g + past + current*response, length
 
         f = torch.cat(features)
-        logits, values = self.heads(self.encoder(f)).detach().T
-        offset = self.policy_offset(actions)
-        return dict(features=f, offset=offset, prior=(logits+offset).softmax(0), value=values,
+        return dict(features=f, offset=self.policy_offset(actions),
                     visits=torch.zeros(len(f)), total=torch.zeros(len(f)), children={},
                     transition=transition, actions=actions)
 
-    def step(self, grad, loss, measure, mode, execution="first"):
+    @torch.no_grad()
+    def predict_nodes(self, nodes):
+        if not nodes:
+            return
+        features = [node['features'] for node in nodes]
+        outputs = self.heads(self.encoder(torch.cat(features)))
+        for node, scores in zip(nodes, outputs.split([len(f) for f in features])):
+            logits, node['value'] = scores.T
+            node['prior'] = (logits+node['offset']).softmax(0)
+
+    def expand(self, state, remaining):
+        node = self.prepare_node(state, remaining)
+        self.predict_nodes([node])
+        return node
+
+    def step(self, grad, loss, measure, mode, execution="first", batch_measure=None):
         self.step_metrics = "chosen_experts=none value_labels=0"
         if grad.norm() < 1e-10:
             return torch.zeros_like(grad)
@@ -186,6 +199,7 @@ class Search:
                 cached = node['children'].get(a)
                 fresh = cached is None
                 level = len(path)
+                request = None
                 if fresh:
                     rollout = True
                     delta, future, length = node['transition'](a)
@@ -193,7 +207,12 @@ class Search:
                     stop = frontier or level == self.depth
                     probe = mode in ('every','hybrid') or (mode=='endpoint' and (stop or execution=='best'))
                     if probe:
-                        cost, measured = measure(offset, mode in ('every','hybrid') and not stop)
+                        request = offset, mode in ('every','hybrid') and not stop
+                observation = yield request
+                subtree = None
+                if fresh:
+                    if probe:
+                        cost, measured = observation
                         if stop:
                             examples.append((first, base-cost))
                         if measured is not None:
@@ -204,9 +223,10 @@ class Search:
                     record[-1] = float(mode in ('endpoint','forecast'))
                     child = State(offset,future,cost,(*state.records[-19:],(delta,future-state.gradient)),
                                   .5*(state.actions+record))
-                    subtree = None
                     if frontier or not stop:
-                        subtree = self.expand(child,self.depth if frontier else self.depth-level)
+                        subtree = self.prepare_node(child,self.depth if frontier else self.depth-level)
+                yield subtree
+                if fresh:
                     cached = child,subtree
                     node['children'][a] = cached
                 state,node = cached
@@ -221,6 +241,43 @@ class Search:
                 cost -= (node['prior'] @ node['value']).item()
             return path,cost,examples,lowest,best_prefix
 
+        def run_wave(jobs):
+            # Each active traversal yields twice per level: its optional probe,
+            # then its optional node for policy/value inference. Cached edges
+            # participate in the barriers without requesting work.
+            active = []
+            results = [None]*len(jobs)
+            for i,job in enumerate(jobs):
+                traversal = simulate(job)
+                active.append((i,traversal,next(traversal)))
+            while active:
+                observations = [None]*len(active)
+                forward_only = []
+                for j,(_,_,request) in enumerate(active):
+                    if request is not None:
+                        if batch_measure is not None and not request[1]:
+                            forward_only.append(j)
+                        else:
+                            observations[j] = measure(*request)
+                if forward_only:
+                    offsets = torch.stack([active[j][2][0] for j in forward_only])
+                    losses = batch_measure(offsets)
+                    for j,cost in zip(forward_only,losses):
+                        observations[j] = cost,None
+                nodes = [traversal.send(obs) for (_,traversal,_),obs in zip(active,observations)]
+                self.predict_nodes([n for n in nodes if n is not None])
+                following = []
+                for i,traversal,_ in active:
+                    try:
+                        following.append((i,traversal,next(traversal)))
+                    except StopIteration as done:
+                        results[i] = done.value
+                active = following
+            return results
+
+        def run_single(job):
+            return run_wave([job])[0]
+
         completed = 0
         while completed < self.simulations:
             # Reserve distinct root branches per wave. Each subtree has one
@@ -233,7 +290,10 @@ class Search:
                 scores[a] = -torch.inf
                 seed = torch.randint(2**31,(),generator=self.rng).item() if self.workers>1 else 0
                 jobs.append((a,seed))
-            results = self.pool.map(simulate,jobs) if self.pool else map(simulate,jobs)
+            if self.pool:
+                results = self.pool.map(run_single,jobs)
+            else:
+                results = run_wave(jobs)
             for path,cost,examples,lowest,prefix in results:
                 for parent, action, parent_cost in path:
                     parent['visits'][action] += 1
@@ -317,7 +377,7 @@ class Search:
 
 def run(args, data, mode, pool=None):
     torch.manual_seed(args.seed)
-    print(f'{mode} seed={args.seed} planner={args.planner} workers={args.workers} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
+    print(f'{mode} seed={args.seed} planner={args.planner} workers={args.workers} lockstep={args.lockstep} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
@@ -378,10 +438,17 @@ def run(args, data, mode, pool=None):
             with probe_lock:
                 return measure_unlocked(offset, with_gradient)
 
+        def batch_measure(offsets):
+            nonlocal calls
+            calls += len(offsets)
+            size = args.pilot if mode=='hybrid' else len(y)
+            return leaf_losses(model,offsets,x[:size],y[:size]).tolist()
+
         if mode == 'path':
             move = baseline.step(grad, loss.item())
         else:
-            move = search.step(grad,loss.item(),measure,mode,args.execution)
+            move = search.step(grad,loss.item(),measure,mode,args.execution,
+                               batch_measure if args.lockstep else None)
         if not torch.isfinite(move).all():
             raise FloatingPointError(f'nonfinite {mode} move at update {step+1}')
         with torch.no_grad():
@@ -417,6 +484,7 @@ if __name__=='__main__':
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
+    p.add_argument('--lockstep',action='store_true', help='batch search predictions across --workers traversals')
     p.add_argument('--planner',choices=('fixed','frontier'),default='fixed')
     p.add_argument('--workers',type=int,default=1,help='parallel root branches within the CPU allocation')
     p.add_argument('--execution', choices=('first','leaf','best'), default='first')
@@ -434,10 +502,10 @@ if __name__=='__main__':
         p.error('--seconds must be nonnegative')
     if min(args.steps,args.depth,args.simulations,args.batch,args.pilot,args.valid,args.threads)<1 or args.valid>5000 or args.batch+args.pilot>45000:
         p.error('invalid training or search dimensions')
-    if not 1 <= args.workers <= args.threads:
-        p.error('--workers must be between one and --threads')
-    torch.set_num_threads(max(1,args.threads//args.workers))
+    if args.workers < 1 or (not args.lockstep and args.workers > args.threads):
+        p.error('--workers must be positive and threaded search requires one CPU thread per worker')
+    torch.set_num_threads(args.threads if args.lockstep else max(1,args.threads//args.workers))
     data,_ = load_data(args.data)
-    with (ThreadPoolExecutor(args.workers) if args.workers > 1 else nullcontext()) as pool:
+    with (ThreadPoolExecutor(args.workers) if args.workers > 1 and not args.lockstep else nullcontext()) as pool:
         for mode in (('endpoint','every') if args.mode=='both' else (args.mode,)):
             run(args,data,mode,pool)
