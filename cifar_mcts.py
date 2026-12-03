@@ -3,6 +3,7 @@ import argparse
 import math
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import torch
@@ -198,12 +199,26 @@ def run(args, data, mode):
         raise ValueError('hybrid requires an endpoint subset and two disjoint full batches')
     calls = backwards = 0
     start = time.monotonic()
-    for step in range(args.steps):
-        ids = train[torch.randperm(len(train),generator=rng)[:args.batch+pilot_size]]
-        main, pilot = ids[:args.batch], ids[args.batch:]
+    batches_per_epoch = math.ceil(len(train)/args.batch)
+    steps = args.epochs*batches_per_epoch if args.epochs else args.steps
+    validation_seconds = 0.
+    for step in range(steps):
+        epoch, batch = divmod(step, batches_per_epoch)
+        if args.epochs:
+            if batch == 0:
+                order = train[torch.randperm(len(train), generator=rng)]
+            begin = batch*args.batch
+            main = order[begin:begin+args.batch]
+            # A disjoint pilot from the same training permutation, wrapping at epoch end.
+            indices = (begin+len(main)+torch.arange(pilot_size)) % len(order)
+            pilot = order[indices]
+        else:
+            ids = train[torch.randperm(len(train),generator=rng)[:args.batch+pilot_size]]
+            main, pilot = ids[:args.batch], ids[args.batch:]
         model.train()
         model.zero_grad()
-        loss = F.cross_entropy(model(images(data[0][main])),data[1][main])
+        logits = model(images(data[0][main]))
+        loss = F.cross_entropy(logits,data[1][main])
         loss.backward()
         grad = torch.cat([p.grad.flatten() for p in params.values()])
         if mode != 'path':
@@ -231,15 +246,27 @@ def run(args, data, mode):
         with torch.no_grad():
             for p,d in zip(params.values(),move.split(sizes)):
                 p.add_(d.view_as(p))
-        print(f'{mode} step={step+1} loss={loss.item():.4f} move={move.norm():.4f} pilot_forwards={calls}',flush=True)
-        if args.seconds and time.monotonic()-start >= args.seconds:
+        elapsed = time.monotonic()-start
+        stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+        acc = (logits.argmax(1)==data[1][main]).float().mean().item()
+        print(f'{mode} timestamp={stamp} seconds={elapsed:.3f} epoch={epoch+1} batch={batch+1} '
+              f'step={step+1} loss={loss.item():.5f} accuracy={acc:.5f} move={move.norm():.4f} '
+              f'pilot_forwards={calls}', flush=True)
+        timed_out = args.seconds and elapsed >= args.seconds
+        if step+1 == steps or timed_out or (args.epochs and batch+1 == batches_per_epoch):
+            validation_start = time.monotonic()
+            vl,va = evaluate(model,data,valid)
+            validation_seconds += time.monotonic()-validation_start
+            elapsed = time.monotonic()-start
+            stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+            print(f'{mode} timestamp={stamp} epoch={epoch+1} updates={step+1} '
+                  f'training_seconds={elapsed-validation_seconds:.3f} seconds={elapsed:.3f} '
+                  f'val_loss={vl:.5f} val_accuracy={va:.3%} pilot_forwards={calls} '
+                  f'pilot_backwards={backwards} value_examples={search.value_examples} '
+                  f'value_mae={search.absolute_error/max(1,search.value_examples):.4f} '
+                  f'zero_gain_mae={search.persistence_error/max(1,search.value_examples):.4f}',flush=True)
+        if timed_out:
             break
-    training_seconds = time.monotonic()-start
-    vl,va = evaluate(model,data,valid)
-    print(f'{mode} updates={step+1} training_seconds={training_seconds:.2f} val_loss={vl:.5f} val_accuracy={va:.3%} seconds={time.monotonic()-start:.2f} '
-          f'pilot_forwards={calls} pilot_backwards={backwards} value_examples={search.value_examples} '
-          f'value_mae={search.absolute_error/max(1,search.value_examples):.4f} '
-          f'zero_gain_mae={search.persistence_error/max(1,search.value_examples):.4f}',flush=True)
 
 
 if __name__=='__main__':
@@ -249,8 +276,11 @@ if __name__=='__main__':
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
+    p.add_argument('--epochs', type=int, help='train on complete shuffled passes instead of a step budget')
     p.add_argument('--seconds', type=int, default=0, help='training wall-time budget (0 uses only --steps)')
     args = p.parse_args()
+    if args.epochs is not None and (args.epochs < 1 or args.seconds):
+        p.error('--epochs requires a positive epoch count and no time cutoff')
     if args.seconds < 0:
         p.error('--seconds must be nonnegative')
     if min(args.steps,args.depth,args.simulations,args.batch,args.pilot,args.valid,args.threads)<1 or args.valid>5000 or args.batch+args.pilot>45000:
