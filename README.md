@@ -134,3 +134,38 @@ validation metrics; it does not score the test split. The history banks use
 32 observed intervals. Fractional and window features are equally weighted
 and blended with the directional secant according to alignment with the
 latest move. Midpoint runs split a common estimated arc-length budget.
+
+### Expanded CPU sweep with fractional Adams forecasts
+
+On the cluster, submit `sbatch --parsable cifar_cpu.sbatch` from the checkout
+containing the cached `data/cifar-10-binary.tar.gz`. No GPU is requested.
+The job uses the default CPU partition; pass `-p PARTITION` if your allocation
+requires one. The 512-element array runs two separate two-thread workers per
+element. Each worker has two randomized, reproducibly assigned cases.
+At full occupancy this uses 2,048 CPUs. Each element has a two-hour limit.
+Resubmission skips finalized cases and retries interrupted ones from epoch one.
+To retry an individual element use `sbatch --array=INDEX cifar_cpu.sbatch`.
+
+The grid has 768 scalar-path, Adam and midpoint comparisons and 1,280 Adams
+runs. Every configuration uses the same four seeds, 24 epochs, and validation
+split. Adams AB and ABM integrate the gradient with a finite-memory Caputo
+model. Weights and loss use ordinary left or trapezoidal quadrature. The
+reference distance for fractional units is one unit of parameter-vector L2
+distance. Both methods use predictor/corrector gradient disagreement for
+adaptive subdivision of the scalar solver's proposed travel budget. The
+minimum nominal substep is one eighth of that batch's budget. The tolerance
+is a target, and the CSV records how often an accepted substep exceeded it.
+Synthetic history is discarded after applying the endpoint displacement.
+
+Fixed fractional orders range from 0.125 to 1 in increments of 0.125. Two
+online versions start at 0.25 and 0.75. They adjust a bounded order from
+the next observed gradient error using a finite-difference derivative of
+the quadrature coefficients, holding the prior forecast nodes and field
+values fixed. The exponent 0.25 used to weight the secant fit is separate.
+Gradient angle, gradient-norm RMSE, and loss RMSE compare consecutive
+minibatches and therefore include sampling noise.
+
+Each array element writes `cifar-cpu-JOBID_INDEX.out` and `.err`; each case
+writes `results/cifar-cpu-expanded/CASE/progress.log` and `epochs.csv`.
+Run `.venv-hpc/bin/python cifar_cpu_sweep.py --summary` to count finished
+runs and write `summary.csv` for configurations with all four seeds.

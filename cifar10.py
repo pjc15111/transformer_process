@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from adams_rollout import AdamsRollout
 from distance_rollout import DistanceRollout
 from path_alpha import PowerLawSolver
 from vector_rollout import VectorMidpointSolver
@@ -72,7 +73,7 @@ def evaluate(model, data, ids):
     return loss / len(ids), correct / len(ids)
 
 
-def train_case(train, test, method, rate, seed, epochs, batch_size, output, test_final=True, schedule="constant", substeps=4, model=None, bank=None, progress=None):
+def train_case(train, test, method, rate, seed, epochs, batch_size, output, test_final=True, schedule="constant", substeps=4, model=None, bank=None, progress=None, fractional_order=1., learn_order=False, tolerance=.1):
     if model is None:
         torch.manual_seed(seed)
         model = classifier()
@@ -83,6 +84,9 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
     valid, training = split[:5000], split[5000:]
     if method == 'adam':
         opt = torch.optim.Adam(params, lr=rate)
+    elif method in ('ab','abm'):
+        opt = AdamsRollout(method,fractional_order,learn_order,tolerance)
+        opt.factor = rate
     elif method == 'distance':
         opt = DistanceRollout(bank, substeps)
         opt.factor = rate
@@ -98,6 +102,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
     fields = 'method rate seed batch epoch train_loss train_accuracy val_loss val_accuracy seconds test_loss test_accuracy schedule effective_rate'.split()
     if method in ('path-rk2', 'distance'):
         fields.append('substeps')
+    if method in ('ab','abm'):
+        fields.extend(['initial_q','learn_order','tolerance',*opt.metrics()])
     with output.open('x', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -147,6 +153,8 @@ def train_case(train, test, method, rate, seed, epochs, batch_size, output, test
                 row['test_loss'], row['test_accuracy'] = evaluate(model, test, torch.arange(len(test[1])))
             if method in ('path-rk2', 'distance'):
                 row['substeps'] = substeps
+            if method in ('ab','abm'):
+                row.update(initial_q=fractional_order,learn_order=learn_order,tolerance=tolerance,**opt.metrics())
             writer.writerow(row)
             stream.flush()
             print(method, rate, seed, epoch, f'val_loss={vl:.4f} acc={va:.2%}', flush=True)
