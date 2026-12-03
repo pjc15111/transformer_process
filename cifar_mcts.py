@@ -49,6 +49,7 @@ class Search:
         self.records = ()
         self.actions = torch.zeros(7)
         self.previous = None
+        self.pending_actions = []
 
     def expand(self, s, remaining):
         g = s.gradient
@@ -109,7 +110,7 @@ class Search:
             old, move = self.previous
             self.records = (*self.records[-19:], (move, grad-old))
         zero = torch.zeros_like(grad)
-        base, _ = measure(zero, False)
+        base = loss if mode == "forecast" else measure(zero, False)[0]
         endpoint_examples = []
         root_state = State(zero, grad, loss, self.records, self.actions)
         root = self.expand(root_state, self.depth)
@@ -138,7 +139,7 @@ class Search:
                     offset = state.offset+delta
                     future = node['forecasts'][a]
                     terminal = level+1==self.depth
-                    if mode!='endpoint' or terminal:
+                    if mode in ('every', 'hybrid') or (terminal and mode == 'endpoint'):
                         cost, measured = measure(offset, mode!='endpoint' and not terminal)
                         if terminal:
                             endpoint_examples.append((path[0][1], base - cost))
@@ -147,7 +148,7 @@ class Search:
                     else:
                         cost = state.loss + (.5*(state.gradient+future)).dot(delta).item()
                     record = node['actions'][a].clone()
-                    record[-1] = float(mode=='endpoint')
+                    record[-1] = float(mode in ('endpoint', 'forecast'))
                     child = State(offset,future,cost,(*state.records[-19:],(delta,future-state.gradient)),
                                   .5*(state.actions+record))
                     subtree = None if terminal else self.expand(child,self.depth-level-1)
@@ -162,15 +163,26 @@ class Search:
         selected = returns.masked_fill(~most, -torch.inf).argmax().item()
         move = root['lengths'][selected]*root['dirs'][selected]
         logits, values = self.heads(self.encoder(root['features'])).T
-        # One policy label per real decision, one value label per distinct
-        # measured leaf. Revisiting a cached leaf adds no training example.
-        indices, labels = zip(*endpoint_examples)
-        targets = values.new_tensor(labels)
-        predictions = values[list(indices)]
-        self.value_examples += len(labels)
-        self.absolute_error += (predictions.detach()-targets).abs().sum().item()
-        self.persistence_error += targets.abs().sum().item()
-        objective = -logits.log_softmax(0)[selected] + F.smooth_l1_loss(predictions,targets)
+        objective = -logits.log_softmax(0)[selected]
+        if mode == 'forecast':
+            # Only executed actions get measured targets. At depth D, the
+            # current real minibatch loss completes the label from D moves ago.
+            self.pending_actions.append((root['features'][selected].clone(), loss))
+            if len(self.pending_actions) > self.depth:
+                features, initial_loss = self.pending_actions.pop(0)
+                predictions = self.heads(self.encoder(features))[1:2]
+                targets = predictions.new_tensor([initial_loss-loss])
+            else:
+                predictions = targets = values[:0]
+        else:
+            indices, labels = zip(*endpoint_examples)
+            targets = values.new_tensor(labels)
+            predictions = values[list(indices)]
+        if targets.numel():
+            self.value_examples += targets.numel()
+            self.absolute_error += (predictions.detach()-targets).abs().sum().item()
+            self.persistence_error += targets.abs().sum().item()
+            objective = objective + F.smooth_l1_loss(predictions,targets)
         self.opt.zero_grad()
         objective.backward()
         self.opt.step()
@@ -221,7 +233,7 @@ def run(args, data, mode):
         loss = F.cross_entropy(logits,data[1][main])
         loss.backward()
         grad = torch.cat([p.grad.flatten() for p in params.values()])
-        if mode != 'path':
+        if mode not in ('path', 'forecast'):
             x,y = images(data[0][pilot]), data[1][pilot]
 
         def measure(offset, with_gradient):
@@ -272,7 +284,7 @@ def run(args, data, mode):
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--data',type=Path,default=Path('data/cifar-10-binary.tar.gz'))
-    p.add_argument('--mode',choices=('endpoint','every','hybrid','both','path'),default='endpoint')
+    p.add_argument('--mode',choices=('endpoint','every','hybrid','both','path','forecast'),default='endpoint')
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
