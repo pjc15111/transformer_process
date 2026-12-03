@@ -119,6 +119,7 @@ class Search:
                     forecasts=forecasts, actions=actions)
 
     def step(self, grad, loss, measure, mode):
+        self.step_metrics = "chosen_experts=none value_labels=0"
         if grad.norm() < 1e-10:
             return torch.zeros_like(grad)
         if self.previous is not None:
@@ -179,12 +180,22 @@ class Search:
         move = root['lengths'][selected]*root['dirs'][selected]
         logits, values = self.heads(self.encoder(root['features'])).T
         objective = -(logits+root['offset']).log_softmax(0)[selected]
+        action = root['actions'][selected]
+        names = ('gradient', *(f'adams{order:g}' for order in ORDERS))
+        mixture = '+'.join(f'{name}:{float(weight):g}' for name,weight in zip(names,action[:5]) if weight)
+        predicted_action = root['prior'].argmax().item()
+        prior_only = root['offset'].softmax(0)
+        self.step_metrics = (
+            f'chosen_experts={mixture} multiplier={math.exp(action[5].item()):g} '
+            f'policy_top1={int(predicted_action == selected)} policy_nll={objective.item():.6g} '
+            f'prior_top1={int(prior_only.argmax().item() == selected)} '
+            f'prior_nll={-prior_only[selected].log().item():.6g}')
         if mode == 'forecast':
             # Only executed actions get measured targets. At depth D, the
             # current real minibatch loss completes the label from D moves ago.
-            self.pending_actions.append((root['features'][selected].clone(), loss))
+            self.pending_actions.append((root['features'][selected].clone(), loss, root['value'][selected].clone()))
             if len(self.pending_actions) > self.depth:
-                features, initial_loss = self.pending_actions.pop(0)
+                features, initial_loss, issued = self.pending_actions.pop(0)
                 predictions = self.heads(self.encoder(features))[1:2]
                 targets = predictions.new_tensor([initial_loss-loss])
             else:
@@ -193,9 +204,16 @@ class Search:
             indices, labels = zip(*endpoint_examples)
             targets = values.new_tensor(labels)
             predictions = values[list(indices)]
+            issued = root['value'][list(indices)]
+        self.step_metrics += f' value_labels={targets.numel()}'
         if targets.numel():
+            error = (issued-targets).abs()
+            signs = (issued.sign()==targets.sign()).float()
+            self.step_metrics += (f' value_step_mae={error.mean().item():.6g}'
+                                  f' zero_gain_step_mae={targets.abs().mean().item():.6g}'
+                                  f' value_sign_accuracy={signs.mean().item():.6g}')
             self.value_examples += targets.numel()
-            self.absolute_error += (predictions.detach()-targets).abs().sum().item()
+            self.absolute_error += error.sum().item()
             self.persistence_error += targets.abs().sum().item()
             objective = objective + F.smooth_l1_loss(predictions,targets)
         self.opt.zero_grad()
@@ -280,7 +298,7 @@ def run(args, data, mode):
         acc = (logits.argmax(1)==data[1][main]).float().mean().item()
         print(f'{mode} timestamp={stamp} seconds={elapsed:.3f} epoch={epoch+1} batch={batch+1} '
               f'step={step+1} loss={loss.item():.5f} accuracy={acc:.5f} move={move.norm():.4f} '
-              f'pilot_forwards={calls}', flush=True)
+              f'pilot_forwards={calls}', getattr(search, 'step_metrics', ''), flush=True)
         timed_out = args.seconds and elapsed >= args.seconds
         if step+1 == steps or timed_out or (args.epochs and batch+1 == batches_per_epoch):
             validation_start = time.monotonic()
