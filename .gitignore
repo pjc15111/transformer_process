@@ -8,3 +8,12 @@ __pycache__/
 /.agents/
 /.codex/
 /.aws/
+
+# Editor and local build byproducts
+\#*#
+.\#*
+*~
+*.py[cod]
+.pytest_cache/
+
+/data/

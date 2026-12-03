@@ -1,0 +1,2 @@
+learn_q,learn_k,learn_v,test_loss,accuracy,seconds,rms,gradient_rmse,persistence_gradient,loss_rmse,gradient_sign,negative_gradient_fraction,steps,encoding
+True,True,True,0.11868876963853836,0.9656999707221985,105.7588504399173,0.21846831662373634,0.004456565140508881,0.006394152803190225,0.08416241068844091,0.6531149901055893,0.3343391987517498,4690,travel

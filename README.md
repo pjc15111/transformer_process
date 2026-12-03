@@ -1,60 +1,136 @@
-# Transformer process
+# Optimizer experiments on MNIST and CIFAR-10
 
-From the project root on the HPC login node, submit setup to a GPU compute node:
+The experiments compare Adam with optimizers that estimate curvature from
+recent parameter updates. CIFAR-10 uses a residual CNN. MNIST uses a small
+fully connected classifier.
 
-```bash
-sbatch setup.sbatch
+## Local setup
+
+Use Python 3.11 or newer and a CPU PyTorch installation. From the repository root:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
-Setup loads `python/3.12`, creates `.venv-hpc`, and installs the PyTorch
-2.6.0 CUDA 12.4 wheel. If the cluster lists a patch-specific module name,
-set `PYTHON_MODULE` to that name before setup and use it in the job shell.
-Setup reuses installed packages and checks a CUDA tensor operation. After setup
-succeeds (see `slurm-<jobid>.out`), submit the training job:
+## MNIST coordinate-step experiment
 
-```bash
-sbatch train.sbatch
+Run `.venv/bin/python mnist.py` with a CPU PyTorch installation. By default
+the script reads the four standard compressed MNIST IDX files from
+`/tmp/mnist-idx`. Use `--data DIRECTORY` to select another location and
+`--epochs N` for a longer comparison.
+
+To download the dataset:
+
+```sh
+mkdir -p /tmp/mnist-idx
+for split in train t10k; do
+  for file in images-idx3-ubyte labels-idx1-ubyte; do
+    curl -fL "https://storage.googleapis.com/cvdf-datasets/mnist/$split-$file.gz" \
+      -o "/tmp/mnist-idx/$split-$file.gz"
+  done
+done
 ```
 
-The job requests one GPU on `general-gpu` for one hour and writes its training
-log to `slurm-<jobid>.out`. To override training defaults, pass arguments after
-the script name, for example `sbatch train.sbatch --steps 500 --seed 2`.
+Plain SGD (learning rate 0.1), Adam, and a learned coordinate optimizer train the same 32-hidden-unit classifier
+from identical initial weights on identical minibatches. The shared predictor
+uses five steps of per-weight history and tensor summaries. It fits a local
+cubic with positive quadratic curvature, selects a bounded step toward its
+minimum, and learns online from next-batch loss and gradient prediction errors.
+Each epoch ends with evaluation on the official MNIST test set.
 
-On a local machine without environment modules, setup uses `.venv` and
-honors `PYTHON` and `PIP_INDEX_URL`.
+## CIFAR-10 residual CNN
 
-The starter configuration has four always-awake, independently parameterized,
-single-layer workers (width 256, four heads). At each public token, all four
-publish their input KVs before any reads. Each worker attends to those inputs
-and all workers' prior input and completed-state KVs. Workers fire in the
-fixed order 3 → 2 → 1 → 0. Each completed state is immediately visible to
-subsequent workers at the same token position. Each worker forms its next query from its own previous
-post-feed-forward hidden state, starting with a learned initial vector. Worker 0 always supplies
-the categorical distribution for the next public token.
+The CPU example uses PyTorch and Python 3.11 or newer. The model has three
+two-convolution residual blocks with 16, 32, and 64 channels and a global
+average pooling classifier. Inputs are scaled to [−1, 1]. A fixed split of
+45,000 training and 5,000 validation examples keeps optimizer selection
+separate from the official 10,000-example test set.
 
-Training generates fresh register-language traces and teacher-forces the public
-inputs. It records detached KVs and worker hidden states, then scores
-the fixed public writer with cross-entropy in parallel disjoint three-round windows.
-Gradients cross live state writes inside each window. Window boundaries truncate
-them. Training logs report next-token loss and correct ASK answers per minibatch.
-For free generation, call `model.rollout(prefix, steps=N)` where N includes
-the prefix rounds and fits the configured context. Its first return value holds
-the sampled next token at each round. After the supplied prefix, every worker
-consumes the same sampled global token. Workers maintain distinct continuous
-state histories. The initial experiment uses supervised training and a fixed
-always-awake schedule.
+Download the official binary archive and run one comparison arm:
 
-## Conventional baseline
+```sh
+curl -fL https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz -o /tmp/cifar-10-binary.tar.gz
+.venv/bin/python cifar10.py --data /tmp/cifar-10-binary.tar.gz --method path --output cifar-path.csv
+```
 
-Submit `sbatch train.sbatch --model transformer` for the four-layer causal
-decoder. It uses width 256, four heads, and full-sequence teacher forcing.
-The feed-forward widths absorb the parameter budget used by the workers'
-separate embeddings and readouts, matching total size to within 256 parameters
-at each context length. Both models print their parameter counts. Use the same
-seed, batch size, length, and step count to compare them on identical traces.
+Choose `--method adam` for Adam. The `--rate` argument sets the Adam learning
+rate or the path multiplier. The path optimizer uses fixed α = 0.25, a
+32-move history, and curvature floor 5. Each epoch writes losses, accuracies,
+and cumulative wall time to the output CSV.
 
-Pass `--eval-traces 256` to score the trained model on 256 fresh register traces.
-Evaluation uses a separate generator seeded with the training seed plus one.
-The final line reports mean next-token loss and the number of correct ASK
-answers out of all scored answers. Both models see identical evaluation traces
-for the same seed, length and evaluation count.
+To reproduce the comparison, run
+`.venv/bin/python cifar10_study.py --data /tmp/cifar-10-binary.tar.gz`.
+It screens three constant rates per optimizer for ten epochs on a common
+seed, then uses the lowest final validation loss to select one rate per
+method for three matched seeds at 24 epochs. Each seed runs both a constant
+rate and a schedule multiplying the rate by 0.3 after epochs 12 and 18.
+Only these final comparisons evaluate the test set. Per-epoch logs are saved
+in `results/cifar10/`. Run `python3 cifar10_report.py` to regenerate the
+three-seed summary and validation plot from the completed logs.
+
+Across three matched CIFAR-10 confirmation seeds, path with decay reached
+79.45% mean test accuracy and Adam with decay reached 77.95%. At constant
+rates, Adam reached 74.99% and path reached 72.83%.
+See the [final metrics](results/cifar10/summary.csv) and
+[validation curves](results/cifar10/validation.svg).
+
+## Earlier results
+
+The MNIST [measurements](results/mnist/) and [figures](results/mnist/figures/)
+are kept together. Start with the [path-length vs. Adam batch-size
+comparison](results/mnist/batch_comparison.csv) and its
+[plot](results/mnist/figures/batch-comparison.svg).
+Historical sweep scripts write to their working directory unless they accept
+an explicit output argument. For example, from the repository root:
+
+```sh
+(cd results/mnist && ../../.venv/bin/python ../../batch_comparison.py)
+```
+
+The [coordinate-step writeup](docs/coordinate_steps.pdf) and
+[register-language results](docs/register_results.md) are archived in `docs/`.
+
+### Vector gradient rollout
+
+The CIFAR-10 example accepts `--method path-rk2 --substeps 4`. This
+experimental optimizer projects each stored move on the predicted downhill
+direction and regresses the **full vector** of observed gradient changes
+against that projection. Its component along the direction sets the travel
+speed using curvature floor 5. Its transverse component turns the predicted
+gradient. Explicit midpoint integration advances both displacement and
+predicted gradient over a total integration interval equal to the scheduled
+path multiplier. The classifier receives the summed displacement once.
+The first update uses the scalar solver's curvature prior of 10. The history
+contains only applied batch updates and observed gradient changes.
+
+### One-GPU CIFAR-10 sweep on UConn HPC
+
+Use a CUDA-enabled PyTorch environment on the cluster. Submit from the repository root.
+The first job downloads the official binary archive into `data/` and verifies
+its checksum. Subsequent jobs reuse it. The download needs outbound HTTPS
+from the compute node. To use a pre-staged archive, pass `--data PATH`.
+
+```sh
+sbatch cifar_gpu.sbatch --streams 3
+tail -F results/cifar-gpu-sweep/overall.log
+```
+
+Each of 128 runs has its own directory. Follow its `progress.log` for every
+batch, including loss, accuracy and effective rate. Its live
+`epochs-*.partial.csv` records training and validation metrics per epoch and
+becomes `epochs.csv` on success. The overall log records starts, completions,
+failures and a progress snapshot every 30 seconds while batches are finishing.
+Slurm captures stdout and stderr in `cifar-sweep-JOBID.out` and `.err`.
+Resubmitting to the same output directory skips finished cases and restarts
+interrupted cases from epoch one, retaining earlier attempt logs.
+
+The grid crosses two seeds, two batch sizes (128, 256), constant/decayed
+rates, path multipliers 1.75/3, three gradient-history estimators (directional
+secants, four ordinary distance windows, four normalized Caputo orders), and
+one/four midpoint substeps. Scalar path and Adam controls cover the same
+seeds, batches and schedules, with two rates per method. The sweep compares
+validation metrics; it does not score the test split. The history banks use
+32 observed intervals. Fractional and window features are equally weighted
+and blended with the directional secant according to alignment with the
+latest move. Midpoint runs split a common estimated arc-length budget.

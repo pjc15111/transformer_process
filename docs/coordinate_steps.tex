@@ -1,0 +1,83 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\title{Predicting the next value of each weight from its own history}
+\author{}
+\date{}
+\begin{document}
+\maketitle
+
+Give each scalar weight its own tiny predictor. Its inputs are local to that
+weight, its learned parameters belong to that weight, and its output is a
+one-dimensional model of how loss changes when the weight moves.
+Each predictor proposes its next weight value independently. All weights then
+move together. The approximation drops every mixed partial derivative at
+every order. The first derivative of a scalar loss is already a vector;
+the first omitted interactions occur in the Hessian.
+
+\section*{A predictor with two learned numbers}
+Here is one concrete cubic version. At training step $n$, for weight $w_i$,
+the ordinary backward pass supplies $g_i=\partial_i L$. Give its predictor
+two trainable scalars $a_i,b_i$ representing the estimated second and third
+pure derivatives. Their learned values carry history from step to step.
+The local forecast for a signed displacement $s$ is
+\[
+ P_i(s)=g_i s+\tfrac12 a_i s^2+\tfrac16 b_i s^3.
+\]
+This is an online polynomial predictor, with no hidden layer. More generally
+one can keep one coefficient for every pure derivative from order two through
+a chosen order $K$. A finite implementation must choose a cutoff or a
+parametric curve that ties the higher derivatives together.
+
+\section*{From predicted derivatives to the next weight}
+For $g_i\ne0$, set $d_i=-\operatorname{sign}(g_i)$ and look along
+$s=d_i r$, $r\ge0$. The predicted slope with respect to distance is
+\[
+ D_i(r)=d_i g_i+a_i r+\tfrac12 b_i d_i r^2.
+\]
+Find the smallest positive root where $D_i$ crosses from negative to positive
+within a trusted radius $R_i$. This requires at most a quadratic solve.
+For $b_i=0$ and $a_i>0$, the distance is $|g_i|/a_i$. A root that merely
+touches zero does not indicate a turn. Given a qualifying root $r_i$, take
+$w_i^{\rm next}=w_i+d_i r_i$. An optional multiplier below one targets an
+undershoot. If $g_i=0$, leave the weight in place. During startup or when the
+fit supplies no qualifying root, use a small capped downhill step. This
+fallback also supplies the observations needed to start learning coefficients.
+
+\section*{Learning from the step already taken}
+Save the executed displacements $s_i$ after any caps or fallbacks. The
+predicted next loss and the auxiliary training objective are
+\[
+ \widehat L_{n+1}=L_n+\sum_i P_i(s_i),\qquad
+ E=(L_{n+1}-\widehat L_{n+1})^2.
+\]
+The next ordinary forward pass supplies $L_{n+1}$. With residual
+$e=\widehat L_{n+1}-L_{n+1}$, the derivatives of $E$ for the tiny predictors
+are simply
+\[
+ \partial_{a_i}E=e s_i^2,\qquad \partial_{b_i}E=e s_i^3/3 .
+\]
+Treat the saved steps as fixed labels when updating the coefficients.
+Thus one scalar residual can train every predictor using elementwise
+operations. Predictor arithmetic, coefficient storage, and saved history
+cost resources, but the main model needs no extra evaluation.
+
+The residual describes the whole move. A single observation cannot say which
+weight or derivative order caused an error. The next ordinary backward pass
+also provides a more local optional training signal: compare its gradient
+for each weight to $P_i'(s_i)=g_i+a_i s_i+b_i s_i^2/2$. Changes in other
+weights and changes of minibatch affect that target too. With correlated
+moves, fitted coefficients may describe effective curvature along the
+training trajectory rather than true pure partials.
+
+\section*{What the approximation buys and costs}
+The scheme is exact for a separable cubic loss when its coefficients are
+known and the chosen roots exist inside the trust radii. In a coupled loss,
+even exact pure derivatives need not give the right joint move. For
+$L(x,y)=(x+y)^2$ at $(1,1)$, each axis predicts a displacement of $-2$.
+Taking both arrives at $(-1,-1)$ with the original loss. The omitted mixed
+term accounts for the entire discrepancy. The proposed experiment is whether
+per-weight fits learn useful steps despite this coupling. Compare quadratic
+and cubic predictors with Adam at equal wall time, recording next-loss
+prediction error, frequency of fallback steps, and held-out loss.
+\end{document}

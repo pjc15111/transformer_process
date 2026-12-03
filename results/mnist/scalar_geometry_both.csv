@@ -1,0 +1,2 @@
+learn_q,learn_k,learn_v,test_loss,accuracy,seconds,rms,gradient_rmse,persistence_gradient,loss_rmse,gradient_sign,negative_gradient_fraction,steps,encoding
+True,True,True,0.11944671720266342,0.9660999774932861,114.02909905603155,0.21865269265093232,0.004488289803647587,0.006441370886514687,0.08453851200228372,0.6531009539946562,0.3340947441677864,4690,both
