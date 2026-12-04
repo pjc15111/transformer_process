@@ -16,15 +16,15 @@ def transition_token(action, move, before, after, old_grad, new_grad, loss_real,
     next_norm = new_grad.norm().item()
     agreement = -move.dot(old_grad).item()/max(length*norm, 1e-30)
     turn = old_grad.dot(new_grad).item()/max(norm*next_norm, 1e-30)
-    extra = action[6:8].tolist() if len(action)==9 else [0.,0.]
+    extra = action[6:8].tolist() if len(action)>=9 else [0.,0.]
     return move.new_tensor([*action[:5].tolist(), *extra, action[5].item(),
                             math.log1p(length), math.asinh(before), math.asinh(after),
                             math.asinh(before-after), math.log1p(next_norm), agreement, turn,
-                            float(loss_real), float(grad_real), 0., 0.])
+                            float(loss_real), float(grad_real), 0., 0., *action[8:-1].tolist()])
 
 
 def sequence(state, horizon, history_input="rich"):
-    tokens = state.gradient.new_zeros(WINDOW+1,TOKEN_SIZE)
+    tokens = state.gradient.new_zeros(WINDOW+1,TOKEN_SIZE+max(0,len(state.actions)-9))
     if state.history:
         tokens[WINDOW-len(state.history):WINDOW] = torch.stack(state.history)
     if history_input == 'old':
@@ -37,20 +37,20 @@ def sequence(state, horizon, history_input="rich"):
     else:
         tokens[-1,10] = math.asinh(state.loss)
         tokens[-1,12] = math.log1p(state.gradient.norm().item())
-        tokens[-1,15:] = tokens.new_tensor([*state.observed,1.,horizon])
+        tokens[-1,15:19] = tokens.new_tensor([*state.observed,1.,horizon])
     return tokens[None]
 
 
 class HistoryEncoder(nn.Module):
-    def __init__(self, kind):
+    def __init__(self, kind, token_size=TOKEN_SIZE):
         super().__init__()
         self.kind = kind
         if kind == 'mlp':
-            self.net = nn.Sequential(nn.Flatten(1),nn.Linear((WINDOW+1)*TOKEN_SIZE,24),nn.Tanh())
+            self.net = nn.Sequential(nn.Flatten(1),nn.Linear((WINDOW+1)*token_size,24),nn.Tanh())
         elif kind == 'gru':
-            self.net = nn.GRU(TOKEN_SIZE,24,batch_first=True)
+            self.net = nn.GRU(token_size,24,batch_first=True)
         else:
-            self.input = nn.Linear(TOKEN_SIZE,24)
+            self.input = nn.Linear(token_size,24)
             self.position = nn.Parameter(torch.zeros(WINDOW+1,24))
             nn.init.normal_(self.position,std=.02)
             self.net = nn.TransformerEncoderLayer(24, 2, 48, dropout=0., batch_first=True)

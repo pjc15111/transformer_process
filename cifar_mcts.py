@@ -16,7 +16,8 @@ from torch.func import functional_call
 
 from adams_rollout import coefficients
 from adams_search import leaf_losses, unit
-from mcts_history import WINDOW, HistoryEncoder, moments, native_move, transition_token, sequence
+from coordinate_experts import CoordinateExperts, NAMES as COORD_NAMES
+from mcts_history import TOKEN_SIZE, WINDOW, HistoryEncoder, moments, native_move, transition_token, sequence
 from path_alpha import PowerLawSolver
 from cifar10 import classifier, evaluate, images, load_data
 
@@ -44,7 +45,7 @@ class State:
 
 
 class Search:
-    def __init__(self, seed, simulations, depth, gradient_bias_steps=100, planner="fixed", pool=None, workers=1, named_actions=False, architecture="original", extra_experts=False, history_input="rich"):
+    def __init__(self, seed, simulations, depth, gradient_bias_steps=100, planner="fixed", pool=None, workers=1, named_actions=False, architecture="original", extra_experts=False, history_input="rich", coordinate_objective=None, parameter_sizes=None):
         self.history_input = history_input
         self.architecture = architecture
         self.extra_experts = extra_experts
@@ -53,6 +54,11 @@ class Search:
             # Keep multiplier at index 5 and provenance at the last index.
             self.action_menu = tuple(torch.cat((a[:6],torch.zeros(2),a[-1:])) for a in NAMED_ACTIONS)
             self.action_menu += tuple(torch.tensor([0.]*6+flags+[1.]) for flags in ([1.,0.],[0.,1.]))
+        self.coordinate = None
+        if coordinate_objective:
+            self.coordinate = CoordinateExperts(coordinate_objective,parameter_sizes,seed)
+            self.action_menu = tuple(torch.cat((a[:-1],torch.zeros(3),a[-1:])) for a in self.action_menu)
+            self.action_menu += tuple(torch.cat((torch.zeros(8),flag,torch.ones(1))) for flag in torch.eye(3))
         self.history = ()
         self.stats = None
         self.last_observation = None
@@ -68,7 +74,7 @@ class Search:
         self.simulations = simulations
         self.depth = depth
         if architecture != 'original':
-            self.encoder = HistoryEncoder(architecture)
+            self.encoder = HistoryEncoder(architecture,TOKEN_SIZE+(3 if self.coordinate else 0))
         else:
             self.encoder = nn.Sequential(nn.Linear(10 if named_actions else 19, 24), nn.Tanh())
         self.heads = nn.Linear(24, 2*len(self.action_menu) if named_actions else 2)
@@ -195,7 +201,10 @@ class Search:
                 fit = self.history_fit(state)
             down,_,h,nodes,rates,field,response = fit
             if action >= len(NAMED_ACTIONS):
-                delta = native_move(state.stats, action==len(NAMED_ACTIONS), self.adam_lr)
+                if action>=len(NAMED_ACTIONS)+2:
+                    delta = self.coordinate.propose(action-len(NAMED_ACTIONS)-2,state,h)
+                else:
+                    delta = native_move(state.stats, action==len(NAMED_ACTIONS), self.adam_lr)
                 length = delta.norm().item()
                 if length == 0:
                     return delta,g,0.
@@ -276,6 +285,8 @@ class Search:
 
     def step(self, grad, loss, measure, mode, execution="first", batch_measure=None):
         self.step_metrics = "chosen_experts=none value_labels=0"
+        if self.coordinate:
+            self.coordinate.observe(grad)
         if grad.norm() < 1e-10:
             return torch.zeros_like(grad)
         if self.previous is not None:
@@ -484,8 +495,10 @@ class Search:
         action = root['actions'][selected]
         names = ('gradient', *(f'adams{order:g}' for order in ORDERS))
         def mixture(record):
-            if len(record)==9 and record[6]: return 'adam'
-            if len(record)==9 and record[7]: return 'momentum'
+            if len(record)>=9 and record[6]: return 'adam'
+            if len(record)>=9 and record[7]: return 'momentum'
+            for name,flag in zip(COORD_NAMES,record[8:-1]):
+                if flag: return name
             return '+'.join(f'{name}:{float(weight):g}' for name,weight in zip(names,record[:5]) if weight)
         route = '/'.join(f'{mixture(r)}@{math.exp(r[5].item()):g}' for r in records)
         predicted_action = root['prior'].argmax().item()
@@ -540,6 +553,10 @@ class Search:
         elif self.architecture != 'original':
             # One real displacement may aggregate several simulated edges.
             self.last_observation = (torch.stack(records).mean(0),loss)
+        if self.coordinate:
+            h=self.history_fit(root_state)[2]
+            self.coordinate.record(root_state,move,h)
+            self.step_metrics += ' '+self.coordinate.metrics
         self.previous = grad,move
         return move
 
@@ -548,12 +565,13 @@ def run(args, data, mode, pool=None):
     torch.manual_seed(args.seed)
     architecture = getattr(args,'architecture','original')
     extra_experts = getattr(args,'extra_experts',False)
+    coordinate_objective = getattr(args,'coordinate_objective',None)
     history_input = 'old' if architecture=='original' else getattr(args,'history_input','rich')
-    print(f'{mode} seed={args.seed} architecture={architecture} history_input={history_input} extra_experts={extra_experts} named_actions={getattr(args,'named_actions',False)} planner={args.planner} workers={args.workers} lockstep={args.lockstep} batch_prepare={getattr(args,'batch_prepare',False)} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
+    print(f'{mode} seed={args.seed} coordinate_objective={coordinate_objective} architecture={architecture} history_input={history_input} extra_experts={extra_experts} named_actions={getattr(args,'named_actions',False)} planner={args.planner} workers={args.workers} lockstep={args.lockstep} batch_prepare={getattr(args,'batch_prepare',False)} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
-    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps,args.planner,pool,args.workers,getattr(args,'named_actions',False),architecture,extra_experts,history_input)
+    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps,args.planner,pool,args.workers,getattr(args,'named_actions',False),architecture,extra_experts,history_input,coordinate_objective,sizes)
     search.early_batch = getattr(args,'batch_prepare',False)
     if mode == 'path':
         baseline = PowerLawSolver('path', False, history_length=32)
@@ -665,6 +683,7 @@ if __name__=='__main__':
         p.add_argument('--'+name,type=int,default=default)
     p.add_argument('--history-input',choices=('old','rich'),default='rich',help='state snapshots or detailed transition observations for history encoders')
     p.add_argument('--architecture',choices=('original','mlp','gru','transformer'),default='original')
+    p.add_argument('--coordinate-objective',choices=('gradient','policy'),help='add three coordinate-shared neural experts')
     p.add_argument('--extra-experts',action='store_true',help='add native Adam and EMA momentum moves')
     p.add_argument('--named-actions',action='store_true',help='score all 60 action labels from one state encoding and construct only visited moves')
     p.add_argument('--batch-prepare',action='store_true',help='batch Adams and QR across lockstep traversals')
@@ -688,6 +707,8 @@ if __name__=='__main__':
         p.error('invalid training or search dimensions')
     if args.architecture!='original' and not args.named_actions:
         p.error('history encoders require --named-actions')
+    if args.coordinate_objective and not args.extra_experts:
+        p.error('coordinate experts extend the --extra-experts bank')
     if args.extra_experts and args.architecture=='original':
         p.error('extra experts require a history encoder')
     if args.named_actions and args.batch_prepare:
