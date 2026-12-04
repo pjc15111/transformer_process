@@ -16,6 +16,7 @@ from torch.func import functional_call
 
 from adams_rollout import coefficients
 from adams_search import leaf_losses, unit
+from mcts_history import WINDOW, HistoryEncoder, moments, native_move, transition_token, sequence
 from path_alpha import PowerLawSolver
 from cifar10 import classifier, evaluate, images, load_data
 
@@ -37,9 +38,24 @@ class State:
     records: tuple  # (actual or simulated displacement, gradient change)
     actions: torch.Tensor  # exponentially weighted mixture, log multiplier, simulated flag
 
+    history: tuple = ()
+    stats: tuple | None = None
+    observed: tuple = (True,True)
+
 
 class Search:
-    def __init__(self, seed, simulations, depth, gradient_bias_steps=100, planner="fixed", pool=None, workers=1, named_actions=False):
+    def __init__(self, seed, simulations, depth, gradient_bias_steps=100, planner="fixed", pool=None, workers=1, named_actions=False, architecture="original", extra_experts=False):
+        self.architecture = architecture
+        self.extra_experts = extra_experts
+        self.action_menu = NAMED_ACTIONS
+        if extra_experts:
+            # Keep multiplier at index 5 and provenance at the last index.
+            self.action_menu = tuple(torch.cat((a[:6],torch.zeros(2),a[-1:])) for a in NAMED_ACTIONS)
+            self.action_menu += tuple(torch.tensor([0.]*6+flags+[1.]) for flags in ([1.,0.],[0.,1.]))
+        self.history = ()
+        self.stats = None
+        self.last_observation = None
+        self.adam_lr = .003
         self.named_actions = named_actions
         self.planner = planner
         self.pool = pool
@@ -50,8 +66,11 @@ class Search:
         self.rng = torch.Generator().manual_seed(seed)
         self.simulations = simulations
         self.depth = depth
-        self.encoder = nn.Sequential(nn.Linear(10 if named_actions else 19, 24), nn.Tanh())
-        self.heads = nn.Linear(24, 2*len(NAMED_ACTIONS) if named_actions else 2)
+        if architecture != 'original':
+            self.encoder = HistoryEncoder(architecture)
+        else:
+            self.encoder = nn.Sequential(nn.Linear(10 if named_actions else 19, 24), nn.Tanh())
+        self.heads = nn.Linear(24, 2*len(self.action_menu) if named_actions else 2)
         nn.init.zeros_(self.heads.weight)
         nn.init.zeros_(self.heads.bias)
         self.value_examples = 0
@@ -59,7 +78,7 @@ class Search:
         self.persistence_error = 0.
         self.opt = torch.optim.Adam([*self.encoder.parameters(), *self.heads.parameters()], lr=.001)
         self.records = ()
-        self.actions = torch.zeros(7)
+        self.actions = torch.zeros(len(self.action_menu[0]))
         self.previous = None
         self.pending_actions = []
 
@@ -164,6 +183,8 @@ class Search:
         g = state.gradient
         features = torch.cat((state.actions, g.new_tensor([
             state.loss, math.log1p(g.norm().item()), remaining/self.depth])))[None]
+        if self.architecture != 'original':
+            features = sequence(state, remaining/self.depth)
         fit = None
         lengths = {}
 
@@ -172,6 +193,15 @@ class Search:
             if fit is None:
                 fit = self.history_fit(state)
             down,_,h,nodes,rates,field,response = fit
+            if action >= len(NAMED_ACTIONS):
+                delta = native_move(state.stats, action==len(NAMED_ACTIONS), self.adam_lr)
+                length = delta.norm().item()
+                if length == 0:
+                    return delta,g,0.
+                table = torch.stack([coefficients(nodes,length,q,False)[:-1] for q in ORDERS]).float()
+                w = table.mean(0)
+                future = g + w[:-1] @ rates + w[-1]*response(delta/length)
+                return delta,future,length
             length_id, mixture_id = divmod(action,len(MIX))
             if length_id not in lengths:
                 length = h*FACTORS[length_id]
@@ -191,10 +221,10 @@ class Search:
             future = g + past.mean(0) + current.mean()*response(direction)
             return length*direction,future,length
 
-        count = len(NAMED_ACTIONS)
-        return dict(features=features, offset=self.policy_offset(NAMED_ACTIONS),
+        count = len(self.action_menu)
+        return dict(features=features, offset=self.policy_offset(self.action_menu),
                     visits=torch.zeros(count), total=torch.zeros(count), children={},
-                    transition=transition, actions=NAMED_ACTIONS)
+                    transition=transition, actions=self.action_menu)
 
     def scores(self, features):
         return self.heads(self.encoder(features)).reshape(-1,2)
@@ -253,7 +283,14 @@ class Search:
         zero = torch.zeros_like(grad)
         base = loss if mode == "forecast" else measure(zero, False)[0]
         endpoint_examples = []
-        root_state = State(zero, grad, loss, self.records, self.actions)
+        if self.extra_experts:
+            self.stats = moments(self.stats,grad)
+        if self.last_observation is not None:
+            action, before = self.last_observation
+            old, move = self.previous
+            token = transition_token(action,move,before,loss,old,grad,True,True)
+            self.history = (*self.history[-(WINDOW-1):],token)
+        root_state = State(zero, grad, loss, self.records, self.actions,self.history,self.stats)
         root = self.expand(root_state, self.depth)
         # Guarantee several distinct root trials before PUCT allocates revisits.
         trials = min(len(root['prior']), max(1, self.simulations//2))
@@ -262,6 +299,7 @@ class Search:
         best_cost = math.inf
         best_path = None
         max_depth = 0
+        rejected = 0
 
         def priorities(node):
             counts = node['visits']
@@ -301,8 +339,6 @@ class Search:
                 if fresh:
                     if probe:
                         cost, measured = observation
-                        if stop:
-                            examples.append((first, base-cost))
                         if measured is not None:
                             future = measured
                     else:
@@ -311,8 +347,20 @@ class Search:
                     record[-1] = float(mode in ('endpoint','forecast'))
                     child = State(offset,future,cost,(*state.records[-19:],(delta,future-state.gradient)),
                                   .5*(state.actions+record))
-                    if frontier or not stop:
-                        subtree = (child,self.depth if frontier else self.depth-level)
+                    valid = math.isfinite(cost) and math.isfinite(future.norm().item()) and math.isfinite(offset.norm().item())
+                    if valid:
+                        if stop and probe:
+                            examples.append((first, base-cost))
+                        if self.architecture != 'original':
+                            child.observed = (probe,probe and measured is not None)
+                            token = transition_token(record,delta,parent_cost,cost,state.gradient,future,*child.observed)
+                            child.history = (*state.history[-(WINDOW-1):],token)
+                        if self.extra_experts:
+                            child.stats = moments(state.stats,future)
+                        if frontier or not stop:
+                            subtree = (child,self.depth if frontier else self.depth-level)
+                    else:
+                        child.loss = math.inf
                 subtree = yield subtree
                 if fresh:
                     cached = child,subtree
@@ -325,7 +373,7 @@ class Search:
             # The frontier value head estimates further gain. The actual
             # endpoint label and the best-node criterion use arrival loss.
             cost = state.loss
-            if frontier:
+            if frontier and node is not None:
                 cost -= (node['prior'] @ node['value']).item()
             return path,cost,examples,lowest,best_prefix
 
@@ -390,6 +438,7 @@ class Search:
             else:
                 results = run_wave(jobs)
             for path,cost,examples,lowest,prefix in results:
+                rejected += int(not math.isfinite(cost))
                 for parent, action, parent_cost in path:
                     parent['visits'][action] += 1
                     parent['total'][action] += parent_cost-cost
@@ -402,9 +451,18 @@ class Search:
         node = root
         records = []
         while node is not None and node['visits'].sum() > 0:
-            most = node['visits'] == node['visits'].max()
+            available = node['visits'].clone()
+            for idx,(candidate,_) in node['children'].items():
+                if not math.isfinite(candidate.loss):
+                    available[idx] = 0
+            if available.max()==0:
+                if not records:
+                    raise FloatingPointError('all visited root moves were nonfinite')
+                break
+            most = available == available.max()
             returns = node['total']/node['visits'].clamp_min(1)
-            edge = returns.masked_fill(~most, -torch.inf).argmax().item()
+            candidates = most.nonzero().flatten()
+            edge = candidates[returns[candidates].argmax()].item()
             if not records:
                 selected = edge
             records.append(node['actions'][edge])
@@ -422,12 +480,14 @@ class Search:
         action = root['actions'][selected]
         names = ('gradient', *(f'adams{order:g}' for order in ORDERS))
         def mixture(record):
+            if len(record)==9 and record[6]: return 'adam'
+            if len(record)==9 and record[7]: return 'momentum'
             return '+'.join(f'{name}:{float(weight):g}' for name,weight in zip(names,record[:5]) if weight)
         route = '/'.join(f'{mixture(r)}@{math.exp(r[5].item()):g}' for r in records)
         predicted_action = root['prior'].argmax().item()
         prior_only = root['offset'].softmax(0)
         self.step_metrics = (
-            f'max_depth={max_depth} executed_depth={len(records)} executed_route={route} chosen_experts={mixture(action)} multiplier={math.exp(action[5].item()):g} '
+            f'rejected_rollouts={rejected} max_depth={max_depth} executed_depth={len(records)} executed_route={route} chosen_experts={mixture(action)} multiplier={math.exp(action[5].item()):g} '
             f'policy_top1={int(predicted_action == selected)} policy_nll={objective.item():.6g} '
             f'prior_top1={int(prior_only.argmax().item() == selected)} '
             f'prior_nll={-prior_only[selected].log().item():.6g}')
@@ -441,15 +501,17 @@ class Search:
             delay = 1 if execution != 'first' else self.depth
             if len(self.pending_actions) > delay:
                 features, output_id, initial_loss, issued = self.pending_actions.pop(0)
-                predictions = self.scores(features)[output_id:output_id+1,1]
+                predictions = self.scores(features.unsqueeze(0))[output_id:output_id+1,1]
                 targets = predictions.new_tensor([initial_loss-loss])
             else:
                 predictions = targets = values[:0]
-        else:
+        elif endpoint_examples:
             indices, labels = zip(*endpoint_examples)
             targets = values.new_tensor(labels)
             predictions = values[list(indices)]
             issued = root['value'][list(indices)]
+        else:
+            predictions = targets = values[:0]
         self.step_metrics += f' value_labels={targets.numel()}'
         if targets.numel():
             error = (issued-targets).abs()
@@ -469,17 +531,22 @@ class Search:
             record = action_record.clone()
             record[-1] = float(index+1 < len(records))
             self.actions = .5*(self.actions+record)
+        if self.architecture != 'original':
+            # One real displacement may aggregate several simulated edges.
+            self.last_observation = (torch.stack(records).mean(0),loss)
         self.previous = grad,move
         return move
 
 
 def run(args, data, mode, pool=None):
     torch.manual_seed(args.seed)
-    print(f'{mode} seed={args.seed} named_actions={getattr(args,'named_actions',False)} planner={args.planner} workers={args.workers} lockstep={args.lockstep} batch_prepare={getattr(args,'batch_prepare',False)} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
+    architecture = getattr(args,'architecture','original')
+    extra_experts = getattr(args,'extra_experts',False)
+    print(f'{mode} seed={args.seed} architecture={architecture} extra_experts={extra_experts} named_actions={getattr(args,'named_actions',False)} planner={args.planner} workers={args.workers} lockstep={args.lockstep} batch_prepare={getattr(args,'batch_prepare',False)} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
-    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps,args.planner,pool,args.workers,getattr(args,'named_actions',False))
+    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps,args.planner,pool,args.workers,getattr(args,'named_actions',False),architecture,extra_experts)
     search.early_batch = getattr(args,'batch_prepare',False)
     if mode == 'path':
         baseline = PowerLawSolver('path', False, history_length=32)
@@ -491,6 +558,7 @@ def run(args, data, mode, pool=None):
     pilot_size = args.batch if mode=='hybrid' else args.pilot
     if mode=='hybrid' and (args.pilot > pilot_size or args.batch+pilot_size > len(train)):
         raise ValueError('hybrid requires an endpoint subset and two disjoint full batches')
+    adam_stats = None
     calls = backwards = 0
     start = time.monotonic()
     batches_per_epoch = math.ceil(len(train)/args.batch)
@@ -515,7 +583,9 @@ def run(args, data, mode, pool=None):
         loss = F.cross_entropy(logits,data[1][main])
         loss.backward()
         grad = torch.cat([p.grad.flatten() for p in params.values()])
-        if mode not in ('path', 'forecast'):
+        if args.epochs:
+            search.adam_lr = .003 * .3**(int(epoch>=args.epochs//2)+int(epoch>=3*args.epochs//4))
+        if mode not in ('adam','path', 'forecast'):
             x,y = images(data[0][pilot]), data[1][pilot]
 
         def measure_unlocked(offset, with_gradient):
@@ -543,7 +613,10 @@ def run(args, data, mode, pool=None):
             size = args.pilot if mode=='hybrid' else len(y)
             return leaf_losses(model,offsets,x[:size],y[:size]).tolist()
 
-        if mode == 'path':
+        if mode == 'adam':
+            adam_stats = moments(adam_stats,grad)
+            move = native_move(adam_stats,True,search.adam_lr)
+        elif mode == 'path':
             move = baseline.step(grad, loss.item())
         else:
             move = search.step(grad,loss.item(),measure,mode,args.execution,
@@ -579,10 +652,12 @@ def run(args, data, mode, pool=None):
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--data',type=Path,default=Path('data/cifar-10-binary.tar.gz'))
-    p.add_argument('--mode',choices=('endpoint','every','hybrid','both','path','forecast'),default='endpoint')
+    p.add_argument('--mode',choices=('endpoint','every','hybrid','both','path','forecast','adam'),default='endpoint')
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
+    p.add_argument('--architecture',choices=('original','mlp','gru','transformer'),default='original')
+    p.add_argument('--extra-experts',action='store_true',help='add native Adam and EMA momentum moves')
     p.add_argument('--named-actions',action='store_true',help='score all 60 action labels from one state encoding and construct only visited moves')
     p.add_argument('--batch-prepare',action='store_true',help='batch Adams and QR across lockstep traversals')
     p.add_argument('--lockstep',action='store_true', help='batch search predictions across --workers traversals')
@@ -603,6 +678,10 @@ if __name__=='__main__':
         p.error('--seconds must be nonnegative')
     if min(args.steps,args.depth,args.simulations,args.batch,args.pilot,args.valid,args.threads)<1 or args.valid>5000 or args.batch+args.pilot>45000:
         p.error('invalid training or search dimensions')
+    if args.architecture!='original' and not args.named_actions:
+        p.error('history encoders require --named-actions')
+    if args.extra_experts and args.architecture=='original':
+        p.error('extra experts require a history encoder')
     if args.named_actions and args.batch_prepare:
         p.error('named actions already defer move preparation until selection')
     if args.batch_prepare and not args.lockstep:
