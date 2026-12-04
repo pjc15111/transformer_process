@@ -41,6 +41,7 @@ class Search:
         self.planner = planner
         self.pool = pool
         self.workers = workers
+        self.early_batch = False
         self.gradient_bias_steps = gradient_bias_steps
         self.updates = 0
         self.rng = torch.Generator().manual_seed(seed)
@@ -71,7 +72,7 @@ class Search:
             offset[others] = math.log(.1/others.sum().item())
         return offset * (1 - self.updates/self.gradient_bias_steps)
 
-    def prepare_node(self, s, remaining):
+    def _node_builder(self, s, remaining):
         g = s.gradient
         down = -unit(g)
         norm = g.norm()
@@ -98,16 +99,7 @@ class Search:
             table = torch.stack([coefficients(nodes,length,q,False)[:-1] for q in ORDERS]).float()
             past = table[:,:-1] @ rates
             current = table[:,-1:]
-            predicted = g + past + current * field
-            experts = torch.cat((down[None], -unit(predicted)))
-            # Double precision distinguishes near-coincident unit rays under
-            # the old 1e-5 Euclidean duplicate threshold.
-            basis, coords = torch.linalg.qr(experts.T.double(), mode='reduced')
-            rays = MIX.double() @ coords.T
-            norms = rays.norm(dim=1)
-            normalized = rays / norms[:,None].clamp_min(1e-12)
-            cosines = normalized @ normalized.T
-            projections = normalized @ (basis.T @ predicted.mean(0).double())
+            experts, norms, cosines, alignment, projections = yield (g,down,past,current,field)
             keep = []
             bank = len(banks)
             banks.append((experts, past.mean(0), current.mean(), length))
@@ -118,7 +110,7 @@ class Search:
             rows = len(keep)
             common = g.new_tensor([s.loss, math.log1p(norm.item()), math.log(h)])
             desc = torch.cat((MIX[keep],g.new_full((rows,1),math.log(factor))),dim=1)
-            summary = torch.stack(((normalized[keep] @ coords[:,0]).float(),
+            summary = torch.stack((alignment[keep].float(),
                                    g.new_full((rows,),remaining/self.depth),
                                    (projections[keep]*length).asinh().float()),dim=1)
             features.append(torch.cat((s.actions.expand(rows,-1),desc,common.expand(rows,-1),summary),dim=1))
@@ -139,6 +131,48 @@ class Search:
         return dict(features=f, offset=self.policy_offset(actions),
                     visits=torch.zeros(len(f)), total=torch.zeros(len(f)), children={},
                     transition=transition, actions=actions)
+
+    @staticmethod
+    def expert_geometry(g, down, past, current, field):
+        # Leading dimensions are optional. Keeping the scalar-history fit in
+        # its original precision matters for nearly cancelling expert mixtures.
+        predicted = g.unsqueeze(-2) + past + current*field.unsqueeze(-2)
+        experts = torch.cat((down.unsqueeze(-2), -unit(predicted)), dim=-2)
+        basis, coords = torch.linalg.qr(experts.transpose(-1,-2).double(), mode='reduced')
+        rays = MIX.double() @ coords.transpose(-1,-2)
+        norms = rays.norm(dim=-1)
+        normalized = rays / norms.unsqueeze(-1).clamp_min(1e-12)
+        cosines = normalized @ normalized.transpose(-1,-2)
+        projections = normalized @ (basis.transpose(-1,-2) @ predicted.mean(-2).double().unsqueeze(-1))
+        alignment = normalized @ coords[...,:1]
+        return experts,norms,cosines,alignment.squeeze(-1),projections.squeeze(-1)
+
+    def prepare_node(self, state, remaining):
+        builder = self._node_builder(state,remaining)
+        inputs = next(builder)
+        while True:
+            try:
+                inputs = builder.send(self.expert_geometry(*inputs))
+            except StopIteration as done:
+                return done.value
+
+    @torch.no_grad()
+    def prepare_batch(self, requests):
+        # Nodes in one wave share every factor, but have distinct histories.
+        # Batch the forecast and tall QR across nodes, one factor at a time.
+        builders = [self._node_builder(state,remaining) for state,remaining in requests]
+        pending = [next(builder) for builder in builders]
+        nodes = []
+        for _ in FACTORS:
+            inputs = (torch.stack(parts) for parts in zip(*pending))
+            geometry = self.expert_geometry(*inputs)
+            pending = []
+            for builder,result in zip(builders,zip(*geometry)):
+                try:
+                    pending.append(builder.send(result))
+                except StopIteration as done:
+                    nodes.append(done.value)
+        return nodes
 
     @torch.no_grad()
     def predict_nodes(self, nodes):
@@ -224,8 +258,8 @@ class Search:
                     child = State(offset,future,cost,(*state.records[-19:],(delta,future-state.gradient)),
                                   .5*(state.actions+record))
                     if frontier or not stop:
-                        subtree = self.prepare_node(child,self.depth if frontier else self.depth-level)
-                yield subtree
+                        subtree = (child,self.depth if frontier else self.depth-level)
+                subtree = yield subtree
                 if fresh:
                     cached = child,subtree
                     node['children'][a] = cached
@@ -243,7 +277,7 @@ class Search:
 
         def run_wave(jobs):
             # Each active traversal yields twice per level: its optional probe,
-            # then its optional node for policy/value inference. Cached edges
+            # then its optional child state for preparation and inference. Cached edges
             # participate in the barriers without requesting work.
             active = []
             results = [None]*len(jobs)
@@ -264,12 +298,19 @@ class Search:
                     losses = batch_measure(offsets)
                     for j,cost in zip(forward_only,losses):
                         observations[j] = cost,None
-                nodes = [traversal.send(obs) for (_,traversal,_),obs in zip(active,observations)]
-                self.predict_nodes([n for n in nodes if n is not None])
+                requests = [traversal.send(obs) for (_,traversal,_),obs in zip(active,observations)]
+                fresh_requests = [r for r in requests if r is not None]
+                if self.early_batch and len(fresh_requests)>1:
+                    nodes = self.prepare_batch(fresh_requests)
+                else:
+                    nodes = [self.prepare_node(*r) for r in fresh_requests]
+                self.predict_nodes(nodes)
+                prepared = iter(nodes)
                 following = []
-                for i,traversal,_ in active:
+                for (i,traversal,_),request in zip(active,requests):
+                    subtree = next(prepared) if request is not None else None
                     try:
-                        following.append((i,traversal,next(traversal)))
+                        following.append((i,traversal,traversal.send(subtree)))
                     except StopIteration as done:
                         results[i] = done.value
                 active = following
@@ -377,11 +418,12 @@ class Search:
 
 def run(args, data, mode, pool=None):
     torch.manual_seed(args.seed)
-    print(f'{mode} seed={args.seed} planner={args.planner} workers={args.workers} lockstep={args.lockstep} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
+    print(f'{mode} seed={args.seed} planner={args.planner} workers={args.workers} lockstep={args.lockstep} batch_prepare={getattr(args,'batch_prepare',False)} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
     search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps,args.planner,pool,args.workers)
+    search.early_batch = getattr(args,'batch_prepare',False)
     if mode == 'path':
         baseline = PowerLawSolver('path', False, history_length=32)
         baseline.alpha.fill_(.25)
@@ -484,6 +526,7 @@ if __name__=='__main__':
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
+    p.add_argument('--batch-prepare',action='store_true',help='batch Adams and QR across lockstep traversals')
     p.add_argument('--lockstep',action='store_true', help='batch search predictions across --workers traversals')
     p.add_argument('--planner',choices=('fixed','frontier'),default='fixed')
     p.add_argument('--workers',type=int,default=1,help='parallel root branches within the CPU allocation')
@@ -502,6 +545,8 @@ if __name__=='__main__':
         p.error('--seconds must be nonnegative')
     if min(args.steps,args.depth,args.simulations,args.batch,args.pilot,args.valid,args.threads)<1 or args.valid>5000 or args.batch+args.pilot>45000:
         p.error('invalid training or search dimensions')
+    if args.batch_prepare and not args.lockstep:
+        p.error('--batch-prepare requires --lockstep')
     if args.workers < 1 or (not args.lockstep and args.workers > args.threads):
         p.error('--workers must be positive and threaded search requires one CPU thread per worker')
     torch.set_num_threads(args.threads if args.lockstep else max(1,args.threads//args.workers))
