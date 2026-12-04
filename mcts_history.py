@@ -23,13 +23,21 @@ def transition_token(action, move, before, after, old_grad, new_grad, loss_real,
                             float(loss_real), float(grad_real), 0., 0.])
 
 
-def sequence(state, horizon):
+def sequence(state, horizon, history_input="rich"):
     tokens = state.gradient.new_zeros(WINDOW+1,TOKEN_SIZE)
     if state.history:
         tokens[WINDOW-len(state.history):WINDOW] = torch.stack(state.history)
-    tokens[-1,10] = math.asinh(state.loss)
-    tokens[-1,12] = math.log1p(state.gradient.norm().item())
-    tokens[-1,15:] = tokens.new_tensor([*state.observed,1.,horizon])
+    if history_input == 'old':
+        # Preserve the original state input, including raw loss and the EMA
+        # of simulated provenance. Expanded expert banks also expose the two
+        # new expert identity weights. Zero padding keeps encoder sizes equal.
+        n = len(state.actions)
+        tokens[-1,:n] = state.actions
+        tokens[-1,n:n+3] = tokens.new_tensor([state.loss, math.log1p(state.gradient.norm().item()), horizon])
+    else:
+        tokens[-1,10] = math.asinh(state.loss)
+        tokens[-1,12] = math.log1p(state.gradient.norm().item())
+        tokens[-1,15:] = tokens.new_tensor([*state.observed,1.,horizon])
     return tokens[None]
 
 

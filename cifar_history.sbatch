@@ -1,6 +1,6 @@
 #!/bin/bash -l
 #SBATCH --job-name=cifar-history
-#SBATCH --array=0-57
+#SBATCH --array=0-105
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2
@@ -20,6 +20,12 @@ modes=(endpoint forecast)
 moves=(best first)
 encoders=(mlp gru transformer)
 extra=()
+history=rich
+# Preserve 0-57. Each new old-input task pairs with task (index - 58).
+if ((index >= 58)); then
+    history=old
+    index=$((index-58))
+fi
 if ((index < 48)); then
     # recipe x simulations x architecture x experts x seed
     recipe=$((index % 2))
@@ -39,6 +45,6 @@ else
         --mode adam --seed "${seeds[index-56]}" --batch 64 --threads "$SLURM_CPUS_PER_TASK" --epochs 24 "$@"
 fi
 exec srun --cpu-bind=cores "${PYTHON_BIN:-.venv-hpc/bin/python}" -u cifar_mcts.py \
-    --named-actions --architecture "$architecture" "${extra[@]}" --planner frontier \
+    --named-actions --history-input "$history" --architecture "$architecture" "${extra[@]}" --planner frontier \
     --mode "${modes[recipe]}" --execution "${moves[recipe]}" --simulations "$budget" \
     --seed "$seed" --batch 64 --pilot 16 --workers 1 --threads "$SLURM_CPUS_PER_TASK" --epochs 24 "$@"

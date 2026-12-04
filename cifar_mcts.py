@@ -44,7 +44,8 @@ class State:
 
 
 class Search:
-    def __init__(self, seed, simulations, depth, gradient_bias_steps=100, planner="fixed", pool=None, workers=1, named_actions=False, architecture="original", extra_experts=False):
+    def __init__(self, seed, simulations, depth, gradient_bias_steps=100, planner="fixed", pool=None, workers=1, named_actions=False, architecture="original", extra_experts=False, history_input="rich"):
+        self.history_input = history_input
         self.architecture = architecture
         self.extra_experts = extra_experts
         self.action_menu = NAMED_ACTIONS
@@ -184,7 +185,7 @@ class Search:
         features = torch.cat((state.actions, g.new_tensor([
             state.loss, math.log1p(g.norm().item()), remaining/self.depth])))[None]
         if self.architecture != 'original':
-            features = sequence(state, remaining/self.depth)
+            features = sequence(state, remaining/self.depth, self.history_input)
         fit = None
         lengths = {}
 
@@ -353,7 +354,10 @@ class Search:
                             examples.append((first, base-cost))
                         if self.architecture != 'original':
                             child.observed = (probe,probe and measured is not None)
-                            token = transition_token(record,delta,parent_cost,cost,state.gradient,future,*child.observed)
+                            if self.history_input == 'old':
+                                token = node['features'][0,-1].clone()
+                            else:
+                                token = transition_token(record,delta,parent_cost,cost,state.gradient,future,*child.observed)
                             child.history = (*state.history[-(WINDOW-1):],token)
                         if self.extra_experts:
                             child.stats = moments(state.stats,future)
@@ -531,7 +535,9 @@ class Search:
             record = action_record.clone()
             record[-1] = float(index+1 < len(records))
             self.actions = .5*(self.actions+record)
-        if self.architecture != 'original':
+        if self.architecture != 'original' and self.history_input == 'old':
+            self.history = (*self.history[-(WINDOW-1):],root['features'][0,-1].clone())
+        elif self.architecture != 'original':
             # One real displacement may aggregate several simulated edges.
             self.last_observation = (torch.stack(records).mean(0),loss)
         self.previous = grad,move
@@ -542,11 +548,12 @@ def run(args, data, mode, pool=None):
     torch.manual_seed(args.seed)
     architecture = getattr(args,'architecture','original')
     extra_experts = getattr(args,'extra_experts',False)
-    print(f'{mode} seed={args.seed} architecture={architecture} extra_experts={extra_experts} named_actions={getattr(args,'named_actions',False)} planner={args.planner} workers={args.workers} lockstep={args.lockstep} batch_prepare={getattr(args,'batch_prepare',False)} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
+    history_input = 'old' if architecture=='original' else getattr(args,'history_input','rich')
+    print(f'{mode} seed={args.seed} architecture={architecture} history_input={history_input} extra_experts={extra_experts} named_actions={getattr(args,'named_actions',False)} planner={args.planner} workers={args.workers} lockstep={args.lockstep} batch_prepare={getattr(args,'batch_prepare',False)} depth={args.depth} batch_size={args.batch} simulations={args.simulations} execution={args.execution} factors={FACTORS} gradient_bias_steps={args.gradient_bias_steps}',flush=True)
     model = classifier()
     params = dict(model.named_parameters())
     sizes = [p.numel() for p in params.values()]
-    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps,args.planner,pool,args.workers,getattr(args,'named_actions',False),architecture,extra_experts)
+    search = Search(args.seed+2,args.simulations,args.depth,args.gradient_bias_steps,args.planner,pool,args.workers,getattr(args,'named_actions',False),architecture,extra_experts,history_input)
     search.early_batch = getattr(args,'batch_prepare',False)
     if mode == 'path':
         baseline = PowerLawSolver('path', False, history_length=32)
@@ -656,6 +663,7 @@ if __name__=='__main__':
     for name,default in [('seed',23711),('steps',20),('depth',3),('simulations',12),
                          ('batch',64),('pilot',16),('valid',5000),('threads',4)]:
         p.add_argument('--'+name,type=int,default=default)
+    p.add_argument('--history-input',choices=('old','rich'),default='rich',help='state snapshots or detailed transition observations for history encoders')
     p.add_argument('--architecture',choices=('original','mlp','gru','transformer'),default='original')
     p.add_argument('--extra-experts',action='store_true',help='add native Adam and EMA momentum moves')
     p.add_argument('--named-actions',action='store_true',help='score all 60 action labels from one state encoding and construct only visited moves')
